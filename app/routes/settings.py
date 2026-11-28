@@ -80,6 +80,7 @@ ENUM_SETTINGS = {
     "invoice_logo_only": frozenset({"true", "false"}),
     # the Amount Due box beside Bill To (#680): shown unless turned off
     "invoice_show_amount_due": frozenset({"true", "false"}),
+    "closing_date_no_password": frozenset({"warn", "refuse"}),
     # how big the logo prints (John's build)
     "invoice_logo_size": frozenset({"small", "medium", "large", "xlarge"}),
     "class_warn_blank": frozenset({"true", "false"}),
@@ -194,6 +195,12 @@ def _guard_closing_period(request: Request, db: Session, fields: dict):
         raise HTTPException(
             status_code=403,
             detail="API tokens cannot set the closing-date override password.",
+        )
+
+    if fields.get("closing_date_no_password") == "warn":
+        raise HTTPException(
+            status_code=403,
+            detail="API tokens cannot loosen the closing date.",
         )
 
     if "closing_date" not in fields:

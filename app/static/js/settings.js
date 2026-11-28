@@ -718,7 +718,16 @@ const SettingsPage = {
                             ${SettingsPage._secretNote(s.closing_date_password)}
                             <div style="font-size:10px; color:var(--text-muted); margin-top:4px;">
                                 With a password set, a change dated on or before the closing date asks for it
-                                and goes through when it is right. Without one, such changes are refused.</div></div>
+                                and goes through when it is right.</div></div>
+                        <div class="form-group"><label for="closing-date-no-password">Without a password</label>
+                            <select id="closing-date-no-password" name="closing_date_no_password" data-admin data-write aria-describedby="closing-date-no-password-help">
+                                <option value="refuse"${s.closing_date_no_password !== 'warn' ? ' selected' : ''}>Refuse the change</option>
+                                <option value="warn"${s.closing_date_no_password === 'warn' ? ' selected' : ''}>Warn, then let it be saved (as QuickBooks does)</option>
+                            </select>
+                            <div id="closing-date-no-password-help" style="font-size:10px; color:var(--text-muted); margin-top:4px;">
+                                When no password is set: a change dated on or before the closing date asks
+                                &ldquo;Save anyway?&rdquo;, or is refused. Each change saved this way is listed in the
+                                Closing Date Exceptions report.</div></div>
                     </div>
                 </div>
 

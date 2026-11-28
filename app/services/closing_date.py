@@ -131,6 +131,31 @@ def _supplied_password(db: Session) -> str | None:
     return closing_date_password.get()
 
 
+# John's build: QuickBooks, with a closing date and no password, warns
+# ("this date is on or before the closing date … continue?") and lets the
+# change be saved. closing_date_no_password = "warn" (chosen in Settings →
+# Closing Date) does the same here:
+# the page asks, and sends the change again with CONFIRM_VALUE in
+# PASSWORD_HEADER (the override's own path: a signed-in person only, never
+# an API token, and recorded as an override like a password). "refuse", the
+# default, keeps Slowbooks' refusal. A password, when set, is asked for either way.
+NO_PASSWORD_KEY = "closing_date_no_password"
+CONFIRM_VALUE = "confirm"
+
+
+def _no_password_mode(db: Session) -> str:
+    row = db.query(Settings).filter(Settings.key == NO_PASSWORD_KEY).first()
+    value = (row.value if row and row.value else "refuse").strip().lower()
+    return "warn" if value == "warn" else "refuse"
+
+
+def locked_for_good(db: Session) -> bool:
+    """A change in the closed period can't be made at all: no password to
+    give, and the company refuses rather than warns."""
+    pw_row = db.query(Settings).filter(Settings.key == "closing_date_password").first()
+    return not (pw_row and pw_row.value) and _no_password_mode(db) == "refuse"
+
+
 def check_closing_date(db: Session, txn_date: date, password: str = None):
     """Raise HTTPException if txn_date is on or before the closing date.
     If a closing_date_password is set and the caller provides it (as the
@@ -176,6 +201,18 @@ def check_closing_date(db: Session, txn_date: date, password: str = None):
             _clear_wrong(key)
             _record_override(db, closing, txn_date)
             return  # Password override accepted
+        if not stored and _no_password_mode(db) == "warn":
+            if password == CONFIRM_VALUE:
+                _record_override(db, closing, txn_date)
+                return  # warned, and the person chose to go ahead
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"The date {txn_date} is on or before the closing date "
+                    f"({closing}). Saving changes a closed period."
+                ),
+                headers={OVERRIDE_HEADER: "confirm"},
+            )
         headers = None
         if stored:
             if password:

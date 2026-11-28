@@ -156,6 +156,9 @@ DEFAULT_SETTINGS = {
     "invoice_logo_only": "false",
     # the Amount Due box beside Bill To on invoices and pledges (#680)
     "invoice_show_amount_due": "true",
+    # John's build: "warn" lets a closed period with no password warn and
+    # save, as QuickBooks does; "refuse" (the default) is Slowbooks' refusal
+    "closing_date_no_password": "refuse",
     # How big the logo prints on the forms (John's build): small is the
     # size it always printed, 60 px tall by 200 wide at most.
     "invoice_logo_size": "small",
