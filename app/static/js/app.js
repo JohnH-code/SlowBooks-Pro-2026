@@ -2114,6 +2114,14 @@ const App = {
         }
         App.navigate(String(t.link || `#/journal/${t.id}`).replace(/^\//, ''));
     },
+    // Enter Cheques with its Find box holding the vendor's name (John's build)
+    searchChequesTo(i) {
+        const v = (App._searchVendors || [])[i];
+        if (!v) return;
+        ExpensesPage._chequeFind = v.name;
+        if ((location.hash || '').split('?')[0] === '#/expenses') App.refresh();
+        else App.navigate('#/expenses');
+    },
     async globalSearch(query) {
         const dropdown = $('#search-results');
         if (!dropdown) return;
@@ -2127,8 +2135,13 @@ const App = {
                 // amount (612.30) shows which document matched.
                 const doc = (num, who, amt) => [num, who, formatCurrency(amt)].filter(Boolean).join(' · ');
                 const sections = [
-                    { key: 'customers', label: T('Customers'), onClick: (item) => `App.navigate('#/customers');closeSearchDropdown();` },
-                    { key: 'vendors', label: 'Vendors', onClick: (item) => `App.navigate('#/vendors');closeSearchDropdown();` },
+                    // John's build: a customer or vendor opens its own page (details,
+                    // documents and payments), not the whole list; a vendor also offers
+                    // Enter Cheques narrowed to its cheques
+                    { key: 'customers', label: T('Customers'), onClick: (item) => `App.navigate('#/customers/${Number(item.id)}');closeSearchDropdown();` },
+                    { key: 'vendors', label: 'Vendors', onClick: (item) => `App.navigate('#/vendors/${Number(item.id)}');closeSearchDropdown();` },
+                    { key: 'vendor_cheques', label: 'Cheques to', onClick: (item) => `App.searchChequesTo(${Number(item._i)});closeSearchDropdown();`,
+                      text: (v) => `All cheques to ${v.name}` },
                     { key: 'items', label: 'Items', onClick: (item) => `App.navigate('#/items');closeSearchDropdown();` },
                     // an account opens its register (#240): the bank register for a
                     // bank or card account, the drill-down for the rest
@@ -2157,6 +2170,10 @@ const App = {
                       text: (t) => App.searchTransactionText(t) },
                 ];
                 App._searchTransactions = results.transactions || [];
+                App._searchVendors = results.vendors || [];
+                if (typeof ExpensesPage !== 'undefined' && typeof ExpensesPage.findCheques === 'function') {
+                    results.vendor_cheques = App._searchVendors.map((v, i) => ({ ...v, _i: i }));
+                }
                 for (const sec of sections) {
                     const items = results[sec.key];
                     if (items && items.length > 0) {

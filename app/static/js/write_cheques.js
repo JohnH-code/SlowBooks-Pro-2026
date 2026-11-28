@@ -97,8 +97,40 @@
             rows.push(tr);
         }
         rows.sort((a, b) => (a.dataset.date < b.dataset.date ? 1 : a.dataset.date > b.dataset.date ? -1 : 0));
+        // what the Find box matches: payee, account, No., amount, date
+        rows.forEach(r => {
+            const cells = Array.from(r.cells).slice(0, 7).map(c => c.textContent.trim());
+            r.dataset.find = cells.concat(cells.map(t => t.replace(/[$,]/g, ''))).join(' ').toLowerCase();
+        });
         const body = rows.map(r => r.outerHTML).join('');
-        return out.slice(0, out.indexOf('<tbody>')) + `<tbody>${body}</tbody>` + out.slice(out.indexOf('</tbody>') + 8);
+        const head = out.slice(0, out.indexOf('<tbody>'));
+        const at = head.indexOf('<div class="table-container">');
+        const find = `<div class="cheques-find" style="display:flex; align-items:center; gap:8px; margin:0 0 8px;">
+                <input type="search" id="cheques-find" aria-label="Find cheques" placeholder="Find: payee, No., amount or account"
+                    style="width:320px;" value="${escapeHtml(ExpensesPage._chequeFind || '')}" oninput="ExpensesPage.findCheques(this.value)">
+                <span id="cheques-find-count" role="status" aria-live="polite" style="font-size:11px; color:var(--text-muted);"></span>
+            </div>`;
+        if (ExpensesPage._chequeFind) setTimeout(() => ExpensesPage.findCheques(ExpensesPage._chequeFind), 0);
+        return (at >= 0 ? head.slice(0, at) + find + head.slice(at) : head)
+            + `<tbody>${body}</tbody>` + out.slice(out.indexOf('</tbody>') + 8);
+    };
+
+    // Enter Cheques' Find box: the list narrowed to the rows whose payee,
+    // No., amount, account or date hold every word typed ("bell 250"),
+    // kept while the page is reopened this session.
+    ExpensesPage.findCheques = function (text) {
+        ExpensesPage._chequeFind = text || '';
+        const words = ExpensesPage._chequeFind.toLowerCase().replace(/[$,]/g, '').split(/\s+/).filter(Boolean);
+        const rows = Array.from(document.querySelectorAll('#page-content tr[data-find]'));
+        let shown = 0;
+        rows.forEach(r => {
+            const hay = r.dataset.find || '';
+            const hit = words.every(w => hay.includes(w));
+            r.style.display = hit ? '' : 'none';
+            if (hit) shown++;
+        });
+        const count = document.getElementById('cheques-find-count');
+        if (count) count.textContent = words.length ? `${shown} of ${rows.length} shown` : '';
     };
 
     function vendorAddress(v) {
