@@ -410,6 +410,8 @@
         form.reference.value = x.reference || '';
         form.reference.dataset.auto = '';
         form.memo.value = x.memo || '';
+        Replace.set(form, 'class_id', x.class_id || '');
+        Replace.set(form, 'job_id', x.job_id || '');
         const vsel = $('#expense-vendor');
         if (vsel) {
             if (x.vendor_id) {
@@ -447,6 +449,38 @@
             }
         }
         form.amount.value = Number(x.amount).toFixed(2);
+    };
+
+    // Duplicate, as QuickBooks' Edit → Duplicate Cheque: a new cheque on the
+    // same bank or card with the saved one's payee, address, class, lines
+    // and memo, dated today with the next number. Attachments and the
+    // cleared mark stay with the original. Changes not yet saved on the
+    // original are left unsaved, after asking.
+    ExpensesPage.qbDuplicate = async function () {
+        const form = $('#expense-form');
+        const id = ExpensesPage._editId;
+        if (!form || !id) return;
+        if (ExpensesPage._qbSnap && ExpensesPage._qbSnap !== qbState(form)
+            && !confirm('This cheque has changes that are not saved. Duplicate it as it was saved, leaving the changes unsaved?')) return;
+        let x;
+        try { x = await API.get(`/expenses/${id}`); } catch (err) { toast(err.message, 'error'); return; }
+        ScanHelper.discard();
+        closeModal();
+        ExpensesPage._qbSnap = null;
+        await ExpensesPage.showForm({ paid_from_account_id: x.paid_from_account_id });
+        const copy = $('#expense-form');
+        if (!copy) return;
+        ExpensesPage.qbFillFrom(x);
+        copy.date.value = todayISO();
+        copy.reference.value = '';
+        copy.reference.dataset.auto = '1';
+        ExpensesPage.qbAccountChanged();
+        ExpensesPage.recalc();
+        const note = $('#expense-quickfill-note');
+        if (note) {
+            note.textContent = `Duplicated from the cheque of ${formatDate(x.date)}${x.reference ? ` (No. ${x.reference})` : ''}: change anything that differs, then save.`;
+            note.style.display = '';
+        }
     };
 
     // Memorize the cheque on the form, as QuickBooks' Memorize does: the
@@ -530,6 +564,7 @@
             <form id="expense-form" class="qb-write-cheques" data-skip-to="#expense-lines" data-skip-text="Skip to the lines" onsubmit="ExpensesPage.save(event)">
                 <div class="qb-toolbar">
                     <button type="button" class="btn btn-sm btn-secondary" onclick="ExpensesPage.qbMemorize()" title="Keep this cheque to enter again, on a schedule or when you choose">Memorize</button>
+                    ${ExpensesPage._editId ? `<button type="button" class="btn btn-sm btn-secondary" onclick="ExpensesPage.qbDuplicate()" title="A new cheque with the same payee, lines and memo, dated today with the next number">Duplicate</button>` : ''}
                     <label class="qb-print-later" title="Print the cheque as soon as it is saved (a bank account only)"><input type="checkbox" name="qb_print"> Print when saved</label>
                     ${typeof AttachFile !== 'undefined' ? AttachFile.html('expense', ExpensesPage._editId || null) : ''}
                 </div>
