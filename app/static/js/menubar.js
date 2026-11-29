@@ -44,6 +44,8 @@ const MenuBar = {
             ['Make General Journal Entries…', 'JournalPage.showForm', 'journal'],
             ['Journal Entries', '#/journal'],
             '-',
+            ['Bookkeeper Inbox', '#/bookkeeper'],
+            '-',
             ['Classes', '#/classes'],
             ['Budgets', '#/budgets'],
             ['Fixed Assets', '#/fixed-assets'],
@@ -108,8 +110,6 @@ const MenuBar = {
             '-',
             ['Bank Accounts (Registers, Reconcile)', '#/banking'],
             ['Bank Rules', '#/bank-rules'],
-            '-',
-            ['Bookkeeper Inbox', '#/bookkeeper'],
         ]],
         ['Reports', [
             ['Report Center', '#/reports'],
