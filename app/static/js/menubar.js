@@ -59,19 +59,15 @@ const MenuBar = {
         ['Customers', [
             ['Customer Center', '#/customers'],
             '-',
-            // one item (John): the invoice list, with its new-invoice button
+            // one item each (John): the list, with its own "+ New" button
             ['Create Invoices', '#/invoices'],
             ['Quick Entry', '#/quick-entry'],
-            ['Enter Sales Receipts…', 'SalesReceiptsPage.showForm', 'sales-receipts'],
-            ['Sales Receipts', '#/sales-receipts'],
-            ['Create Estimates…', 'EstimatesPage.showForm', 'estimates'],
-            ['Estimates', '#/estimates'],
+            ['Enter Sales Receipts', '#/sales-receipts'],
+            ['Create Estimates', '#/estimates'],
             '-',
-            ['Receive Payments…', 'PaymentsPage.showForm', 'payments'],
-            ['Payments', '#/payments'],
+            ['Receive Payments', '#/payments'],
             ['Batch Payments', '#/batch-payments'],
-            ['Create Credit Memos/Refunds…', 'CreditMemosPage.showForm', 'credit-memos'],
-            ['Credit Memos', '#/credit-memos'],
+            ['Create Credit Memos/Refunds', '#/credit-memos'],
             '-',
             ['Collections', '#/collections'],
             ['Recurring Invoices', '#/recurring'],
@@ -400,9 +396,24 @@ const MenuBar = {
         </div>`;
     },
 
+    // At the top of the sidebar: the way back to the menu bar, one click
+    // (Settings → Sidebar was too far to find).
+    sidebarLink() {
+        const head = document.querySelector('#sidebar .sidebar-header');
+        if (!head || document.getElementById('use-menubar')) return;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.id = 'use-menubar';
+        b.className = 'sidebar-use-menubar';
+        b.textContent = 'Use menu bar across the top';
+        b.addEventListener('click', () => MenuBar.setMode('top'));
+        head.appendChild(b);
+    },
+
     start() {
         // a page window (its own window in the desktop app) has no menus
         if (typeof PageWindows !== 'undefined' && PageWindows.isPage) return;
+        MenuBar.sidebarLink();
         MenuBar.render();
         MenuBar.apply(MenuBar.mode());
     },

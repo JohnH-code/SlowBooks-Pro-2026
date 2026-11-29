@@ -83,5 +83,8 @@ def test_the_menu_bar_in_the_page(browser):
         page.click("#menubar .mb-item:has-text('Side Bar')")
         assert page.is_visible("#sidebar") and not page.is_visible("#menubar")
         assert page.evaluate("localStorage.getItem('slowbooks.menuMode')") == "side"
+        # the way back, at the top of the sidebar
+        page.click("#use-menubar")
+        assert page.is_visible("#menubar") and not page.is_visible("#sidebar")
     finally:
         page.close()
