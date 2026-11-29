@@ -59,8 +59,8 @@ const MenuBar = {
         ['Customers', [
             ['Customer Center', '#/customers'],
             '-',
-            ['Create Invoices…', 'InvoicesPage.showForm', 'invoices'],
-            ['Invoices', '#/invoices'],
+            // one item (John): the invoice list, with its new-invoice button
+            ['Create Invoices', '#/invoices'],
             ['Quick Entry', '#/quick-entry'],
             ['Enter Sales Receipts…', 'SalesReceiptsPage.showForm', 'sales-receipts'],
             ['Sales Receipts', '#/sales-receipts'],
