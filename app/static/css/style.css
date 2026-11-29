@@ -4205,3 +4205,39 @@ body.page-window #sidebar, body.page-window #sidebar-toggle { display: none !imp
     background: var(--primary-light); border: 1px solid var(--qb-gold);
 }
 .mem-reminder-line[hidden] { display: none; }
+
+/* ========================================================================
+   MENU BAR (John's build, menubar.js): QuickBooks' menus across the top,
+   above the shortcut bar, in place of the sidebar (View → Side Bar puts
+   the sidebar back, per computer).
+   ======================================================================== */
+#menubar { flex-shrink: 0; background: #f4f6f9; border-bottom: 1px solid #c3cad6; }
+#menubar[hidden] { display: none; }
+#menubar > ul { list-style: none; margin: 0; padding: 0 6px; display: flex; height: 26px; align-items: stretch; }
+#menubar > ul > li { position: relative; }
+#menubar .mb-title {
+    height: 100%; padding: 0 10px; border: 0; background: none; font: inherit;
+    font-size: 12px; color: #1f2937; cursor: default; border-radius: 3px;
+}
+#menubar .mb-title:hover, #menubar .mb-title.open { background: #dbe4f0; }
+#menubar .mb-title:focus-visible { outline: 2px solid #3366cc; outline-offset: -2px; }
+#menubar .mb-menu {
+    position: absolute; top: 100%; left: 0; z-index: 400; min-width: 230px;
+    list-style: none; margin: 0; padding: 4px 0; background: #fff;
+    border: 1px solid #a9b3c2; border-radius: 4px; box-shadow: 0 6px 18px rgba(0,0,0,0.18);
+    max-height: calc(100vh / var(--ui-scale) - 60px); overflow-y: auto;
+}
+#menubar .mb-item {
+    display: block; width: 100%; text-align: left; border: 0; background: none;
+    font: inherit; font-size: 12px; color: #111827; padding: 4px 18px; cursor: default; white-space: nowrap;
+}
+#menubar .mb-item:hover, #menubar .mb-item:focus { background: #3366cc; color: #fff; outline: none; }
+#menubar .mb-sep { height: 1px; background: #e1e5eb; margin: 4px 0; }
+body.menubar-mode #sidebar, body.menubar-mode #sidebar-toggle { display: none; }
+[data-theme="dark"] #menubar { background: #1e2633; border-bottom-color: #374151; }
+[data-theme="dark"] #menubar .mb-title { color: #e5e7eb; }
+[data-theme="dark"] #menubar .mb-title:hover, [data-theme="dark"] #menubar .mb-title.open { background: #2f3b4e; }
+[data-theme="dark"] #menubar .mb-menu { background: #1f2937; border-color: #4b5563; }
+[data-theme="dark"] #menubar .mb-item { color: #e5e7eb; }
+[data-theme="dark"] #menubar .mb-sep { background: #374151; }
+@media print { #menubar { display: none !important; } }
