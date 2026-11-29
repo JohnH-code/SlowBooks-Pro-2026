@@ -100,8 +100,9 @@ const MenuBar = {
             ['Tax Forms', '#/hr/tax-forms'],
         ]],
         ['Banking', [
-            ['Write Cheques…', 'ExpensesPage.showForm', 'expenses'],
-            ['Enter Cheques', '#/expenses'],
+            // one item (John): the cheque list, with its Write Cheque button
+            // and Find box; the form itself is on the shortcut bar
+            ['Write Cheques', '#/expenses'],
             ['Make Deposits', '#/deposits'],
             ['Enter Credit Card Charges', '#/cc-charges'],
             '-',

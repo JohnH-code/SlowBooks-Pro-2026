@@ -63,7 +63,7 @@ def test_the_menu_bar_in_the_page(browser):
         assert page.is_visible("#menubar") and not page.is_visible("#sidebar")
         page.click("#menubar .mb-title:text-is('Banking')")
         items = page.eval_on_selector_all("#menubar .mb-menu .mb-item", "b => b.map(x => x.textContent)")
-        assert items[:4] == ["Write Cheques…", "Enter Cheques", "Make Deposits", "Enter Credit Card Charges"]
+        assert items[:3] == ["Write Cheques", "Make Deposits", "Enter Credit Card Charges"]
         # the keyboard: Right moves to Reports, opened; Escape closes, back on its title
         page.keyboard.press("ArrowRight")
         assert page.evaluate("MenuBar._open") == 6
@@ -75,7 +75,7 @@ def test_the_menu_bar_in_the_page(browser):
         page.click("#menubar .mb-title:text-is('Banking')")
         items = page.eval_on_selector_all("#menubar .mb-menu .mb-item", "b => b.map(x => x.textContent)")
         assert "Bank Rules" not in items
-        page.click("#menubar .mb-item:has-text('Enter Cheques')")
+        page.click("#menubar .mb-item:has-text('Write Cheques')")
         page.wait_for_function("() => location.hash.startsWith('#/expenses')")
         # View → Side Bar, kept
         page.click("#menubar .mb-title:text-is('View')")
