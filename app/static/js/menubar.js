@@ -41,8 +41,8 @@ const MenuBar = {
         ['Company', [
             ['Home', '#/'],
             ['Chart of Accounts', '#/accounts'],
-            ['Make General Journal Entries…', 'JournalPage.showForm', 'journal'],
-            ['Journal Entries', '#/journal'],
+            // one item (John): the journal list, with its new-entry button
+            ['Make General Journal Entries', '#/journal'],
             '-',
             ['Bookkeeper Inbox', '#/bookkeeper'],
             '-',
