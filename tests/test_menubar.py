@@ -32,7 +32,8 @@ def test_every_sidebar_page_is_in_a_menu():
     html = (ROOT / "index.html").read_text(encoding="utf-8")
     side = html[html.index('id="sidebar"'): html.index("</nav>", html.index('id="sidebar"'))]
     routes = set(re.findall(r'href="(#/[^"]*)"', side))
-    missing = [r for r in routes if f"'{r}'" not in JS]
+    # left out at John's choice: Bill Quick Entry
+    missing = [r for r in routes if f"'{r}'" not in JS and r not in ("#/bill-entry",)]
     assert missing == []
 
 

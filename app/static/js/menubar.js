@@ -81,9 +81,9 @@ const MenuBar = {
         ['Vendors', [
             ['Vendor Center', '#/vendors'],
             '-',
-            ['Enter Bills…', 'BillsPage.showForm', 'bills'],
-            ['Bills', '#/bills'],
-            ['Bill Quick Entry', '#/bill-entry'],
+            // one item (John): the bill list, with its Enter Bill button;
+            // Bill Quick Entry left out of the menus (still in the sidebar)
+            ['Enter Bills', '#/bills'],
             ['Pay Bills…', 'BillsPage.showPayForm', 'bills'],
             '-',
             ['Purchase Orders', '#/purchase-orders'],
