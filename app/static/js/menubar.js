@@ -104,7 +104,8 @@ const MenuBar = {
             ['Make Deposits', '#/deposits'],
             ['Enter Credit Card Charges', '#/cc-charges'],
             '-',
-            ['Bank Accounts (Registers, Reconcile)', '#/banking'],
+            ['Reconcile…', 'MenuBar.reconcile', 'banking'],
+            ['Bank Accounts (Registers)', '#/banking'],
             ['Bank Rules', '#/bank-rules'],
         ]],
         ['Reports', [
@@ -210,6 +211,7 @@ const MenuBar = {
         add('CreditMemosPage', typeof CreditMemosPage !== 'undefined' ? CreditMemosPage : null);
         add('JournalPage', typeof JournalPage !== 'undefined' ? JournalPage : null);
         add('CompaniesPage', typeof CompaniesPage !== 'undefined' ? CompaniesPage : null);
+        add('MenuBar', MenuBar);
         return p;
     },
 
@@ -381,6 +383,40 @@ const MenuBar = {
         } else if (e.key === 'Tab') {
             MenuBar.close();
         }
+    },
+
+    // Banking → Reconcile…, as QuickBooks: choose the bank or card account,
+    // then its register opens with Begin Reconciliation over it (the
+    // statement date and ending balance), where each account's Reconcile
+    // button has always been.
+    async reconcile() {
+        let accounts;
+        try { accounts = await API.get('/banking/overview'); } catch (err) { toast(err.message, 'error'); return; }
+        accounts = (accounts || []).filter(a => a.bank_kind === 'bank' || a.bank_kind === 'credit_card');
+        if (!accounts.length) { toast('There are no bank or card accounts to reconcile.', 'error'); return; }
+        const opts = accounts.map(a => `<option value="${Number(a.account_id)}">${escapeHtml(a.name)}${a.bank_kind === 'credit_card' ? ' (card)' : ''}${a.last_reconciled ? ` · reconciled through ${escapeHtml(formatDate(a.last_reconciled))}` : ' · never reconciled'}</option>`).join('');
+        openModal('Reconcile', `
+            <form id="menubar-reconcile" onsubmit="event.preventDefault(); MenuBar._reconcileGo(this.account.value)">
+                <div class="form-group"><label for="menubar-reconcile-account">Account</label>
+                    <select id="menubar-reconcile-account" name="account" autofocus>${opts}</select></div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Continue</button>
+                </div>
+            </form>`);
+    },
+
+    async _reconcileGo(id) {
+        id = Number(id);
+        closeModal();
+        await App.navigate(`#/banking/${id}`);
+        // the register sets the account's context (where the last
+        // reconciliation ended) as it draws; then Begin Reconciliation
+        for (let i = 0; i < 50; i++) {
+            if (BankingPage._ctx && BankingPage._ctx.accountId === id) break;
+            await new Promise(r => setTimeout(r, 100));
+        }
+        BankingPage.startReconcile(id);
     },
 
     // Settings → Sidebar: the same choice, for this computer. Kept out of

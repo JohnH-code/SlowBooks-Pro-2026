@@ -64,7 +64,7 @@ def test_the_menu_bar_in_the_page(browser):
         assert page.is_visible("#menubar") and not page.is_visible("#sidebar")
         page.click("#menubar .mb-title:text-is('Banking')")
         items = page.eval_on_selector_all("#menubar .mb-menu .mb-item", "b => b.map(x => x.textContent)")
-        assert items[:3] == ["Write Cheques", "Make Deposits", "Enter Credit Card Charges"]
+        assert items[:4] == ["Write Cheques", "Make Deposits", "Enter Credit Card Charges", "Reconcile…"]
         # the keyboard: Right moves to Reports, opened; Escape closes, back on its title
         page.keyboard.press("ArrowRight")
         assert page.evaluate("MenuBar._open") == 6
@@ -88,3 +88,9 @@ def test_the_menu_bar_in_the_page(browser):
         assert page.is_visible("#menubar") and not page.is_visible("#sidebar")
     finally:
         page.close()
+
+
+def test_reconcile_asks_which_account_then_begins():
+    body = JS[JS.index("async reconcile()"): JS.index("// Settings → Sidebar")]
+    assert "/banking/overview" in body and "menubar-reconcile-account" in body
+    assert "BankingPage.startReconcile(id)" in body
