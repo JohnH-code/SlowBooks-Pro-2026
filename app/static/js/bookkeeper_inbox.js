@@ -333,7 +333,7 @@ const BookkeeperInbox = {
 
     _lineRow(ln = {}) {
         return `<tr class="bk-line">
-            <td><select class="bk-acct" aria-label="Account">${this._acctOptions(ln.account_id)}</select></td>
+            <td>${AccountQuickAdd.picker(`<select class="bk-acct" aria-label="Account" data-named="${escapeHtml(!ln.account_id && ln.account ? ln.account : '')}">${this._acctOptions(ln.account_id)}</select>`, 'bookkeeper')}</td>
             <td><input class="bk-amt" type="number" step="0.01" aria-label="Amount" value="${ln.amount == null ? '' : Number(ln.amount).toFixed(2)}" oninput="BookkeeperInbox.total()" style="width:110px; text-align:right;"></td>
             <td><input class="bk-memo" aria-label="Memo" value="${escapeHtml(ln.memo || '')}"></td>
             <td><button type="button" class="btn btn-sm btn-secondary" aria-label="Remove line" onclick="this.closest('tr').remove(); BookkeeperInbox.total()">&times;</button></td>
@@ -496,3 +496,43 @@ const BookkeeperInbox = {
         } catch (err) { toast(err.message, 'error'); }
     },
 };
+
+// A line's account can be a new one (as QuickBooks' "<Add New>"): the Add
+// button beside it opens the chart's quick add under the line, filled in
+// with the account the agent named when the chart has no such account
+// ("Office & general: Cleaning" offers Cleaning under Office & general).
+// The new account goes on every account list in the window and is picked
+// on its line.
+if (typeof AccountQuickAdd !== 'undefined') {
+    AccountQuickAdd.register('bookkeeper', {
+        types: ['expense', 'cogs', 'asset', 'liability', 'equity', 'income'],
+        compact: true,
+        chart: () => BookkeeperInbox._accounts,
+        added: () => {
+            BookkeeperInbox._acctById = null;
+            document.querySelectorAll('#bk-lines select.bk-acct, #bk-from').forEach(sel => {
+                const value = sel.value;
+                sel.innerHTML = BookkeeperInbox._acctOptions(null);
+                sel.value = value;
+            });
+        },
+        suggest: (select, panel) => {
+            const named = (select.dataset.named || '').trim();
+            if (!named) return;
+            const parts = named.split(':').map(x => x.trim()).filter(Boolean);
+            const name = parts.pop();
+            panel.querySelector('.aqa-name').value = name;
+            if (!parts.length) return;
+            const parentName = parts.join(': ').toLowerCase();
+            const parent = BookkeeperInbox._accounts.find(a =>
+                BookkeeperInbox._acctPath(a).toLowerCase() === parentName && !a.bank_kind);
+            if (!parent) return;
+            const type = panel.querySelector('.aqa-type');
+            if ([...type.options].some(o => o.value === parent.account_type)) {
+                type.value = parent.account_type;
+                AccountQuickAdd._parents(panel);
+            }
+            panel.querySelector('.aqa-parent').value = String(parent.id);
+        },
+    });
+}
