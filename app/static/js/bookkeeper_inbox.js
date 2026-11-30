@@ -396,14 +396,19 @@ const BookkeeperInbox = {
         const it = this._find(file, id);
         if (!it) return;
         try {
+            if ((it.missing_statement || []).length) {
+                // the statement is to go on this one and isn't there
+                throw new Error(`The statement isn't in To review or Drop (${it.missing_statement.join(', ')}), so it can't be attached. Put it there and open the inbox again.`);
+            }
             this._payload(it, true, { newVendor: true });  // the form's own checks first
             const vid = await VendorQuickAdd.ensure('bk-vendor', { required: false });
             if (vid && !this._vendors.some(v => v.id === vid)) {
                 this._vendors.push({ id: vid, name: document.getElementById('bk-vendor')?.selectedOptions[0]?.textContent || '' });
             }
-            await this._post(file, it, true);
+            const res = await this._post(file, it, true);
             closeModal();
-            toast(`Entered: ${it.vendor || ''} ${formatCurrency(it.total || 0)}`);
+            if (res && (res.missing || []).length) toast(`Entered, but the statement wasn't found, so it isn't attached: ${res.missing.join(', ')}`, 'error');
+            else toast(`Entered: ${it.vendor || ''} ${formatCurrency(it.total || 0)}`);
             App.navigate('#/bookkeeper');
         } catch (err) { toast(err.message, 'error'); }
     },

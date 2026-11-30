@@ -50,7 +50,7 @@ from app.services import file_store
 
 router = APIRouter(prefix="/api/bookkeeper", tags=["bookkeeper"])
 
-TO_REVIEW, DONE, DISMISSED = "To review", "Done", "Dismissed"
+TO_REVIEW, DONE, DISMISSED, DROP = "To review", "Done", "Dismissed", "Drop"
 KINDS = ("bill", "expense", "bill_payment", "reconciliation", "hst_return")
 _NAME = re.compile(r"^[^/\\]+$")
 _ATTACH_TYPE = {"bill": "bill", "expense": "expense", "bill_payment": "expense"}
@@ -264,13 +264,20 @@ def inbox(db: Session = Depends(get_db)):
             except HTTPException as e:
                 files.append({"file": path.name, "error": e.detail, "items": []})
                 continue
-            items = [
-                _resolve(db, it)
-                for it in data["items"]
-                if isinstance(it, dict)
-                and not it.get("entered")
-                and not it.get("dismissed")
-            ]
+            missing = _missing(folder, data)
+            items = []
+            for it in data["items"]:
+                if not isinstance(it, dict) or it.get("entered") or it.get("dismissed"):
+                    continue
+                shown = _resolve(db, it)
+                if missing and _wants_statement(it):
+                    # it is to carry the statement, and the statement isn't
+                    # there: entering it now would leave it off
+                    shown["missing_statement"] = missing
+                    shown["problems"] = shown.get("problems", []) + [
+                        f"Statement not found in To review or Drop: {m}" for m in missing
+                    ]
+                items.append(shown)
             sources = [{"name": p.name, "n": n} for n, p, _ in _sources(folder, data)]
             files.append(
                 {
@@ -290,9 +297,12 @@ def _sources(folder: Path, data: dict) -> list:
     statements/ALD - CAN $ Statement-4696 2026-11-30.pdf") is under the
     company's own folder (the bookkeeper folder's parent), where John
     keeps his statements: shown and attached from there, never moved.
-    Anything outside the company's folder is left out."""
+    Anything outside the company's folder is left out. A bare name still
+    in Drop (the agent named it but left it there) is used from Drop and
+    filed with the rest, so it is attached all the same."""
     out = []
     review = (folder / TO_REVIEW).resolve()
+    drop = (folder / DROP).resolve()
     company = folder.parent.resolve()
     for n, raw in enumerate(data.get("source") or []):
         text = str(raw or "").strip()
@@ -306,9 +316,28 @@ def _sources(folder: Path, data: dict) -> list:
             if not _NAME.match(text) or text.startswith("."):
                 continue
             path = review / text
+            if not path.is_file() and (drop / text).is_file():
+                path = drop / text
         if path.is_file():
-            out.append((n, path, path.parent == review))
+            out.append((n, path, path.parent in (review, drop)))
     return out
+
+
+def _missing(folder: Path, data: dict) -> list:
+    """The statements a file names that can't be found: nothing would be
+    attached for them."""
+    found = {n for n, _, _ in _sources(folder, data)}
+    return [
+        str(raw).strip()
+        for n, raw in enumerate(data.get("source") or [])
+        if n not in found
+        and str(raw or "").strip()
+        and not str(raw).strip().lower().endswith(".json")
+    ]
+
+
+def _wants_statement(item: dict) -> bool:
+    return item.get("kind") in ("bill", "expense") and item.get("attach", True) is not False
 
 
 @router.get("/statement/{name}/{n}")
@@ -379,6 +408,7 @@ def entered(name: str, item_id: str, body: Entered, db: Session = Depends(get_db
     item = _item(data, item_id)
     if item.get("entered"):
         raise HTTPException(status_code=409, detail="Already entered")
+    missing = _missing(folder, data) if _wants_statement(item) and body.entity_type in ("bill", "expense") else []
     attached = []
     if item.get("attach", True) and body.entity_type in ("bill", "expense"):
         for _, f, _inside in _sources(folder, data):
@@ -398,7 +428,7 @@ def entered(name: str, item_id: str, body: Entered, db: Session = Depends(get_db
         "on": date.today().isoformat(),
     }
     _write(path, data)
-    return {"attached": attached, "filed": _settle(folder, path, data)}
+    return {"attached": attached, "missing": missing, "filed": _settle(folder, path, data)}
 
 
 @router.post("/inbox/{name}/{item_id}/dismiss")
