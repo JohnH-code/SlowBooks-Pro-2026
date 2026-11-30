@@ -334,8 +334,6 @@ const BookkeeperInbox = {
         if (it.kind === 'reconciliation') return this.reviewReconciliation(file, it);
         if (it.kind === 'hst_return') return this.reviewHst(file, it);
         this._open = { file, id, kind: it.kind, bill_id: it.bill_id };
-        const vendorOpts = '<option value="">— pick a vendor —</option>' + this._vendors.map(v =>
-            `<option value="${v.id}" ${v.id === it.vendor_id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('');
         const notes = [...it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`),
             ...it.questions.map(q => `<li>${escapeHtml(q)}</li>`)].join('');
         const source = (this._files.find(f => f.file === file) || {}).source || [];
@@ -355,7 +353,7 @@ const BookkeeperInbox = {
             ${source.length ? `<p style="font-size:12px;">Statement: ${source.map(s => this._link(file, s)).join(' &middot; ')}</p>` : ''}
             <form onsubmit="event.preventDefault(); BookkeeperInbox.enter()">
               <div class="form-grid">
-                <div class="form-group"><label for="bk-vendor">Vendor</label><select id="bk-vendor">${vendorOpts}</select></div>
+                <div class="form-group"><label for="bk-vendor">Vendor</label>${VendorQuickAdd.html(this._vendors, { id: 'bk-vendor', required: false })}</div>
                 <div class="form-group"><label for="bk-date">Date</label><input id="bk-date" type="date" value="${escapeHtml(it.date || '')}"></div>
                 ${it.kind !== 'bill_payment' ? `<div class="form-group"><label for="bk-number">${it.kind === 'bill' ? 'Bill no.' : 'Reference'}</label><input id="bk-number" value="${escapeHtml(it.number || '')}"></div>` : ''}
                 ${paidFrom}
@@ -368,14 +366,32 @@ const BookkeeperInbox = {
               </div>
             </form>`, { wide: true });
         document.getElementById('modal')?.classList.add('modal--wide');
+        this._pickVendor(it);
         this.total();
     },
 
+    // The vendor the agent named: picked when the books have it; when they
+    // don't, "+ New Vendor" opens with the statement's name filled in, so a
+    // new vendor is added here (Save, or simply Enter) without leaving the
+    // review.
+    _pickVendor(it) {
+        const sel = document.getElementById('bk-vendor');
+        if (!sel) return;
+        if (it.vendor_id) { sel.value = String(it.vendor_id); return; }
+        if (it.vendor) VendorQuickAdd.prefill('bk-vendor', it.vendor, this._vendors);
+    },
+
     // The item as the form now has it (or, for Enter all ready, as prepared).
-    _payload(it, fromForm) {
+    _payload(it, fromForm, { newVendor = false } = {}) {
         const v = id => document.getElementById(id)?.value;
         const num = x => Math.round((parseFloat(x) || 0) * 100) / 100;
-        const vendorId = fromForm ? parseInt(v('bk-vendor'), 10) || null : it.vendor_id;
+        // newVendor: the check before Enter, when "+ New Vendor" with a name
+        // counts as chosen (it is created only once the rest is in order)
+        const pendingNew = newVendor && v('bk-vendor') === VendorQuickAdd.NEW;
+        if (pendingNew && !(document.getElementById('bk-vendor-new-name')?.value || '').trim()) {
+            throw new Error('Enter a name for the new vendor.');
+        }
+        const vendorId = pendingNew ? -1 : (fromForm ? parseInt(v('bk-vendor'), 10) || null : it.vendor_id);
         const date = fromForm ? v('bk-date') : it.date;
         const memo = fromForm ? v('bk-memo') : it.memo;
         const number = fromForm ? (v('bk-number') || '').trim() : it.number;
@@ -429,6 +445,11 @@ const BookkeeperInbox = {
         const it = this._find(file, id);
         if (!it) return;
         try {
+            this._payload(it, true, { newVendor: true });  // the form's own checks first
+            const vid = await VendorQuickAdd.ensure('bk-vendor', { required: false });
+            if (vid && !this._vendors.some(v => v.id === vid)) {
+                this._vendors.push({ id: vid, name: document.getElementById('bk-vendor')?.selectedOptions[0]?.textContent || '' });
+            }
             await this._post(file, it, true);
             closeModal();
             toast(`Entered: ${it.vendor || ''} ${formatCurrency(it.total || 0)}`);
