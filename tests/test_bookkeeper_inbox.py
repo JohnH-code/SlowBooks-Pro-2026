@@ -441,3 +441,69 @@ def test_the_hst_screen_is_there():
     js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
     assert "reviewHst(file, it)" in js and "/hst-paid`" in js
     assert "Record payment" in js
+
+
+def _sub_account(client):
+    """Office & general, with Cleaning under it (John's chart)."""
+    r = client.post(
+        "/api/accounts",
+        json={"name": "Office & general", "account_type": "expense"},
+    )
+    assert r.status_code in (200, 201), r.text
+    parent = r.json()["id"]
+    r = client.post(
+        "/api/accounts",
+        json={"name": "Cleaning", "account_type": "expense", "parent_id": parent},
+    )
+    assert r.status_code in (200, 201), r.text
+    return parent, r.json()["id"]
+
+
+@pytest.mark.parametrize(
+    "named",
+    ["Office & general: Cleaning", "Office & general:Cleaning", "office & general : cleaning", "Cleaning"],
+)
+def test_a_sub_account_is_found_under_its_parent_and_shown_so(
+    client, seed_accounts, folder, named
+):
+    _vendor(client, "Merry Maids")
+    _, cleaning = _sub_account(client)
+    _drop(
+        folder,
+        "visa.json",
+        [
+            {
+                "id": "1",
+                "kind": "expense",
+                "vendor": "Merry Maids",
+                "date": "2026-11-13",
+                "paid_from": "Credit Card",
+                "lines": [{"account": named, "amount": "182.65"}],
+            }
+        ],
+    )
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == []
+    assert it["lines"][0]["account_id"] == cleaning
+    assert it["lines"][0]["account"] == "Office & general: Cleaning"
+
+
+def test_a_sub_account_under_another_parent_is_not_found(client, seed_accounts, folder):
+    _vendor(client, "Merry Maids")
+    _sub_account(client)
+    _drop(
+        folder,
+        "visa.json",
+        [
+            {
+                "id": "1",
+                "kind": "expense",
+                "vendor": "Merry Maids",
+                "date": "2026-11-13",
+                "paid_from": "Credit Card",
+                "lines": [{"account": "Office Supplies: Cleaning", "amount": "1.00"}],
+            }
+        ],
+    )
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == ["Account not found: Office Supplies: Cleaning"]

@@ -131,6 +131,36 @@ def _by_name(db: Session, model, name):
     )
 
 
+def _account(db: Session, name):
+    """An account by its name, or a sub-account by its place in the chart:
+    "Office & general: Cleaning" (or QuickBooks' "Office & general:Cleaning")
+    is the Cleaning account under Office & general. A plain name is found
+    at any level, as before."""
+    found = _by_name(db, Account, name)
+    if found or ":" not in (name or ""):
+        return found
+    parent = None
+    for part in [p.strip() for p in name.split(":")]:
+        q = db.query(Account).filter(
+            func.lower(Account.name) == part.lower(), Account.is_active.isnot(False)
+        )
+        q = q.filter(Account.parent_id == parent.id) if parent else q
+        parent = q.first()
+        if not parent:
+            return None
+    return parent
+
+
+def _account_path(db: Session, acct) -> str:
+    """The account's name as the inbox shows it: under its parent."""
+    parts, seen = [], set()
+    while acct is not None and acct.id not in seen:
+        seen.add(acct.id)
+        parts.insert(0, acct.name)
+        acct = db.get(Account, acct.parent_id) if acct.parent_id else None
+    return ": ".join(parts)
+
+
 def _money(x) -> Optional[float]:
     try:
         return round(float(str(x).replace(",", "").replace("$", "")), 2)
@@ -155,12 +185,12 @@ def _resolve(db: Session, item: dict) -> dict:
         problems.append(f"Vendor not found: {item.get('vendor') or '(none)'}")
     paid_from = None
     if kind in ("expense", "bill_payment"):
-        paid_from = _by_name(db, Account, item.get("paid_from"))
+        paid_from = _account(db, item.get("paid_from"))
         if not paid_from:
             problems.append(f"Account not found: {item.get('paid_from') or '(none)'}")
     lines = []
     for ln in item.get("lines") or []:
-        acct = _by_name(db, Account, ln.get("account"))
+        acct = _account(db, ln.get("account"))
         amount = _money(ln.get("amount"))
         if not acct:
             problems.append(f"Account not found: {ln.get('account') or '(none)'}")
@@ -168,7 +198,7 @@ def _resolve(db: Session, item: dict) -> dict:
             problems.append(f"No amount on the {ln.get('account') or ''} line")
         lines.append(
             {
-                "account": ln.get("account"),
+                "account": _account_path(db, acct) if acct else ln.get("account"),
                 "account_id": acct.id if acct else None,
                 "amount": amount,
                 "memo": ln.get("memo") or "",
