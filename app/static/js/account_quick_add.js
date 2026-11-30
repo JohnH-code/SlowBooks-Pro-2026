@@ -25,6 +25,7 @@
  *   change       the select's change event fires once the new account is
  *                picked, for a page that saves a pick as it is made
  *   compact      a stacked panel for a table cell, not a form grid
+ *   suggest(select, panel, ctx)  fill the panel in as it opens
  * ctx is the extra value the page passed to picker()/button() (the
  * register's own account id).
  *
@@ -139,6 +140,9 @@ const AccountQuickAdd = {
             }
         });
         AccountQuickAdd._parents(panel);
+        // a page may start the panel filled in (the inbox: the account the
+        // agent named that the chart doesn't have)
+        if (cfg.suggest) cfg.suggest(select, panel, ctx);
         focusFor(panel.querySelector('.aqa-name'), true);
         return panel;
     },
