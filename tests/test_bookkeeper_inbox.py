@@ -134,7 +134,7 @@ def test_entering_attaches_the_statement_and_files_it_under_done(
         json={"entity_type": "expense", "entity_id": eid},
     )
     assert r.status_code == 200, r.text
-    assert r.json() == {"attached": ["Amex Oct.pdf"], "filed": False}
+    assert r.json() == {"attached": ["Amex Oct.pdf"], "missing": [], "filed": False}
     with TestSession() as s:
         (a,) = s.query(Attachment).filter_by(entity_type="expense", entity_id=eid).all()
         assert a.filename == "Amex Oct.pdf"
@@ -613,3 +613,92 @@ def test_a_sub_account_under_another_parent_is_not_found(client, seed_accounts, 
     )
     (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
     assert it["problems"] == ["Account not found: Office Supplies: Cleaning"]
+
+
+def _visa(folder, attach=True):
+    item = {
+        "id": "10",
+        "kind": "expense",
+        "vendor": "Royal Bank Visa",
+        "date": "2026-12-05",
+        "paid_from": "Checking",
+        "number": "EFT",
+        "lines": [{"account": "Office Supplies", "amount": "100.00"}],
+    }
+    if not attach:
+        item["attach"] = False
+    (folder / "To review" / "visa.json").write_text(
+        json.dumps({"title": "Visa", "source": ["Visa Statement.pdf"], "items": [item]})
+    )
+
+
+def _pay(client, it):
+    r = client.post(
+        "/api/expenses",
+        json={
+            "date": it["date"],
+            "vendor_id": it["vendor_id"],
+            "paid_from_account_id": it["paid_from_id"],
+            "amount": 100.0,
+            "lines": [{"account_id": it["lines"][0]["account_id"], "amount": 100.0}],
+        },
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_a_statement_left_in_drop_is_attached_and_filed_from_there(
+    client, seed_accounts, folder, TestSession
+):
+    _vendor(client, "Royal Bank Visa")
+    (folder / "Drop").mkdir()
+    (folder / "Drop" / "Visa Statement.pdf").write_bytes(b"%PDF-1.4 visa")
+    _visa(folder)
+    box = client.get("/api/bookkeeper/inbox").json()
+    (f,) = box["files"]
+    assert f["source"] == [{"name": "Visa Statement.pdf", "n": 0}]
+    (it,) = f["items"]
+    assert it["problems"] == [] and "missing_statement" not in it
+    eid = _pay(client, it)
+    r = client.post(
+        "/api/bookkeeper/inbox/visa.json/10/entered",
+        json={"entity_type": "expense", "entity_id": eid},
+    )
+    assert r.json() == {"attached": ["Visa Statement.pdf"], "missing": [], "filed": True}
+    with TestSession() as s:
+        (a,) = s.query(Attachment).filter_by(entity_type="expense", entity_id=eid).all()
+        assert a.filename == "Visa Statement.pdf"
+    month = folder / "Done" / date.today().strftime("%Y-%m")
+    assert sorted(p.name for p in month.iterdir()) == ["Visa Statement.pdf", "visa.json"]
+    assert not list((folder / "Drop").iterdir())
+
+
+def test_an_item_to_carry_a_missing_statement_says_so_and_is_not_ready(
+    client, seed_accounts, folder
+):
+    _vendor(client, "Royal Bank Visa")
+    _visa(folder)
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["missing_statement"] == ["Visa Statement.pdf"]
+    assert it["problems"] == ["Statement not found in To review or Drop: Visa Statement.pdf"]
+    # if entered anyway (an older screen), the answer says what wasn't attached
+    eid = _pay(client, it)
+    r = client.post(
+        "/api/bookkeeper/inbox/visa.json/10/entered",
+        json={"entity_type": "expense", "entity_id": eid},
+    )
+    assert r.json()["attached"] == [] and r.json()["missing"] == ["Visa Statement.pdf"]
+
+
+def test_an_item_not_carrying_the_statement_is_not_held_up_by_it(
+    client, seed_accounts, folder
+):
+    _vendor(client, "Royal Bank Visa")
+    _visa(folder, attach=False)
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == [] and "missing_statement" not in it
+
+
+def test_the_review_window_refuses_to_enter_without_its_statement():
+    js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
+    assert "it.missing_statement" in js
