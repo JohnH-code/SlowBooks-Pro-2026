@@ -29,6 +29,7 @@ const BookkeeperInbox = {
         ]);
         this._files = box.files || [];
         this._accounts = accounts;
+        this._acctById = null;
         this._vendors = vendors;
         let html = `<div class="page-header"><h2>Bookkeeper Inbox</h2>
             ${this._ready().length ? `<button class="btn btn-primary" data-write onclick="BookkeeperInbox.enterReady()">Enter all ready (${this._ready().length})</button>` : ''}</div>`;
@@ -307,9 +308,27 @@ const BookkeeperInbox = {
         return f ? f.items.find(i => String(i.id) === String(id)) : null;
     },
 
+    // A sub-account reads as in the Chart of Accounts, under its parent:
+    // "Office & general: Cleaning", and the list is in that order, so a
+    // sub-account sits with its parent rather than alone under its own
+    // letter. (accountLabel escapes already: escaping it again showed
+    // "Office &amp; general".)
+    _acctPath(a) {
+        const byId = this._acctById || (this._acctById = new Map(this._accounts.map(x => [x.id, x])));
+        const parts = [], seen = new Set();
+        for (let c = a; c && !seen.has(c.id); c = byId.get(c.parent_id)) {
+            seen.add(c.id);
+            parts.unshift(c.name);
+        }
+        return parts.join(': ');
+    },
+
     _acctOptions(selected) {
-        return '<option value="">— pick an account —</option>' + this._accounts.map(a =>
-            `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${escapeHtml(accountLabel(a))}</option>`).join('');
+        const shown = this._accounts.map(a => [a, this._acctPath(a)]).sort(([a, x], [b, y]) =>
+            (a.account_number || '\uffff').localeCompare(b.account_number || '\uffff', undefined, { numeric: true })
+            || x.localeCompare(y, undefined, { sensitivity: 'base' }));
+        return '<option value="">— pick an account —</option>' + shown.map(([a, path]) =>
+            `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${accountLabel(a, path)}</option>`).join('');
     },
 
     _lineRow(ln = {}) {
