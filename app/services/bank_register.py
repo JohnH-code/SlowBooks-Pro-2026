@@ -169,6 +169,7 @@ _LINKS = {
     "pto": "/#/journal/{txn}",
     "check": "/#/journal/{txn}",
     "adjustment": "/#/journal/{txn}",
+    "inventory_adjustment": "/#/journal/{txn}",
     "sales_tax_payment": "/#/journal/{txn}",
     "iif_import": "/#/journal/{txn}",
     "depreciation": "/#/journal/{txn}",
@@ -208,6 +209,7 @@ _WORDS = {
     "functional_allocation": "Functional allocation",
     "late_fee": "Late fee",
     "adjustment": "Inventory adjustment",
+    "inventory_adjustment": "Inventory adjustment",
     "sales_tax_payment": "Sales tax payment",
     "iif_import": "IIF import",
     "depreciation": "Depreciation",
@@ -446,6 +448,18 @@ def line_scope(db: Session, class_id: int | None = None, job_id: int | None = No
     return test
 
 
+def _own_memo(line_memo, payee, description) -> str:
+    """A line's memo when it says something of its own: "" when it is
+    blank or only repeats the payee or the description."""
+    memo = (line_memo or "").strip()
+    if not memo or memo.casefold() in {
+        (payee or "").strip().casefold(),
+        (description or "").strip().casefold(),
+    }:
+        return ""
+    return memo
+
+
 def account_register(
     db: Session,
     account: Account,
@@ -537,16 +551,13 @@ def account_register(
                     and tl.description != payees.get(txn.id, "")
                     else (txn.description or tl.description or "")
                 ),
-                # John's build: the line's own memo, as QuickBooks shows it
-                # on an account's drill-down ("Fund HST due" rather than
-                # "Expense: ASH Real Estate"); "" when the line has none or
-                # it only repeats the payee or the description
-                "memo": (
-                    tl.description
-                    if tl.description
-                    and tl.description
-                    not in (payees.get(txn.id, ""), txn.description or "")
-                    else ""
+                # the line's own memo, as QuickBooks shows it
+                # on an account's drill-down ("Fund quarterly tax" rather than
+                # "Expense: Harbor Supply"); "" when the line has none or
+                # it only repeats the payee or the description (compared
+                # without case or surrounding spaces)
+                "memo": _own_memo(
+                    tl.description, payees.get(txn.id, ""), txn.description
                 ),
                 "payee": payees.get(txn.id, ""),
                 "reference": refs.get(txn.id, ""),

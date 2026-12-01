@@ -1,4 +1,4 @@
-from datetime import date as dt_date, datetime
+from datetime import date as dt_date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Optional
 
@@ -14,14 +14,17 @@ from pydantic import (
 from app.models.invoices import InvoiceStatus
 from app.schemas.common import (
     StrictModel,
+    NewTaxRate,
     TaxRate,
     TaxRateOut,
     check_line_fits,
     check_line_size,
     check_lines_fit,
+    clean_line_cost_type,
     validate_non_negative_line,
     quantity_text,
 )
+from app.schemas.attachments import PendingAttachmentIds
 
 
 def _rate_json(value) -> str:
@@ -50,18 +53,38 @@ class DiscountTaken(BaseModel):
 
 
 class InvoiceLineCreate(StrictModel):
-    item_id: Optional[int] = None
+    item_id: Optional[int] = Field(
+        None,
+        description="The item sold. A discount is a line on an item whose "
+        "allows_negative_price is true (is_discount on the item's response, "
+        '"Discount or concession" on its form), with a negative rate.',
+    )
     description: Optional[str] = None
     quantity: Decimal = Decimal("1")
-    rate: Decimal = Decimal("0")
+    rate: Decimal = Field(
+        Decimal("0"),
+        description="The unit price. Negative only for a discount, on an "
+        "item whose allows_negative_price is true (send quantity 1 and "
+        "rate -10.00 for $10.00 off); refused on any other item or on a "
+        "line with no item. The discounts may not come to more than the "
+        "other lines, and with a tax rate a taxable discount may not be "
+        "more than the taxable lines. A refund or a return belongs on a "
+        "credit memo, not a negative line.",
+    )
     amount: Decimal = Decimal("0")
     class_name: Optional[str] = None
     job_id: Optional[int] = None
     class_id: Optional[int] = None
     cost_code_id: Optional[int] = None
+    # The revenue's cost type (#1055): one item split on the invoice per
+    # cost code and type. Blank takes the cost code's own type; the income
+    # account is the item's either way.
+    cost_type: Optional[str] = None
     # None = default from the item (its taxable flag) and the customer
     is_taxable: Optional[bool] = None
     line_order: int = 0
+
+    _cost_type = field_validator("cost_type")(clean_line_cost_type)
 
     @model_validator(mode="after")
     def _check_non_negative(self):
@@ -86,6 +109,7 @@ class InvoiceLineResponse(BaseModel):
     job_id: Optional[int] = None
     class_id: Optional[int] = None
     cost_code_id: Optional[int] = None
+    cost_type: Optional[str] = None
     is_taxable: bool = True
     line_order: int
 
@@ -119,10 +143,17 @@ class InvoiceCreate(StrictModel):
     # The Ship To's country; left out, the customer's ship country, as a
     # ship street left out is the customer's (2.31.1 gate, round 3).
     ship_to_country: Optional[str] = Field(None, max_length=100)
-    tax_rate: TaxRate = Decimal("0")
+    tax_rate: NewTaxRate = None
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None
+    tax_exempt: Optional[bool] = Field(
+        None,
+        description="The document's Tax exempt switch (#864): true untaxes "
+        "every line. Left out, a new one starts as its job is, else its "
+        "customer, and an edit keeps what it had. A non-taxable customer's "
+        "document is always exempt.",
+    )
     currency: Optional[str] = None
     exchange_rate: Optional[Decimal] = None
     lines: list[InvoiceLineCreate] = []
@@ -136,6 +167,9 @@ class InvoiceCreate(StrictModel):
     # An invoice that takes the customer past their credit limit is saved
     # only with this; otherwise 409 "credit_limit" (#256).
     allow_over_credit_limit: bool = False
+    # Files attached on the form before this first save (#881, as #796):
+    # the ids POST /api/attachments/pending gave.
+    pending_attachments: PendingAttachmentIds = []
 
     @field_validator("lines")
     @classmethod
@@ -179,6 +213,7 @@ class InvoiceUpdate(StrictModel):
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None
+    tax_exempt: Optional[bool] = None
     currency: Optional[str] = None
     exchange_rate: Optional[Decimal] = None
     is_pledge: Optional[bool] = None
@@ -206,6 +241,24 @@ class ZeroTotalConfirmation(StrictModel):
 
     allow_zero_total: bool = False
     allow_over_credit_limit: bool = False
+
+
+class RetainageLine(BaseModel):
+    """A row a pay application's invoice with no lines prints in place of an
+    empty table: a retainage release, reduction or hold (#815)."""
+
+    description: str
+    amount: Decimal
+
+
+class LinkedPurchaseOrder(BaseModel):
+    """A purchase order that fills the invoice (#986): a plain reference."""
+
+    id: int
+    po_number: str
+    vendor_name: Optional[str] = None
+    status: str
+    total: Decimal = Decimal("0")
 
 
 class InvoiceResponse(BaseModel):
@@ -254,6 +307,13 @@ class InvoiceResponse(BaseModel):
     # Filled by GET /invoices/{id} only: the invoice bills nothing but a
     # retainage release, so it reads as one (#751).
     release_only: bool = False
+    # Filled by GET /invoices/{id} only: what a pay application's invoice with
+    # no lines bills (the release, the retainage given back by a lower
+    # percent, or held), the rows printed in place of an empty table (#815).
+    retainage_lines: list[RetainageLine] = []
+    # Filled by GET /invoices/{id} only: the purchase orders that fill this
+    # invoice (#986), oldest first. Nothing posts on a link.
+    linked_purchase_orders: list[LinkedPurchaseOrder] = []
     # The newest send of this invoice that went out (#780), from the email
     # log: when, and to whom. Read-only and null until one has; a failed
     # send leaves them as they were. Filled by the list, the read, an edit,
@@ -272,10 +332,23 @@ class InvoiceResponse(BaseModel):
     # sale took past what was on hand ("Widget: 2 on hand; this sale takes
     # it to -4."). The sale posted; this says what it did. Empty otherwise.
     warnings: list[str] = []
+    # On the answer to a create or an update only: the exemption certificate
+    # behind an exempt sale (the tax-exempt customer's, or the exempt job's)
+    # is missing, or expired as of the document's date
+    # (services/tax_exemption.certificate_warning). The sale is exempt all
+    # the same; this is for the person to be told. Null otherwise.
+    tax_note: Optional[str] = None
     # On a void: where the balance went, as a sentence (an invoice the
     # QuickBooks Online import carried over, #704).
     notice: Optional[str] = None
     is_sales_receipt: bool = False
+    tax_exempt: bool = False
+    # its own copy of the job's certificate, taken when it was made exempt
+    # (#864); none: the PDF says plain "Sales tax exempt"
+    exempt_certificate_number: Optional[str] = None
+    exempt_certificate_state: Optional[str] = None
+    exempt_certificate_kind: Optional[str] = None
+    exempt_certificate_expires: Optional[dt_date] = None
     is_pledge: bool = False
     fair_value_amount: Optional[Decimal] = None
     fair_value_description: Optional[str] = None
@@ -296,8 +369,30 @@ class InvoiceResponse(BaseModel):
     # shown in place of the offer, which is then cleared.
     discount_taken: Optional[DiscountTaken] = None
     terms_note: Optional[str] = None
+    # The terms-list entry the invoice is tied to (#664), the one its due
+    # date and discount are read from; null when it is tied to none (free
+    # text, an import, or one saved before the list), #810.
+    payment_term_id: Optional[int] = Field(
+        None,
+        description=(
+            "The payment term (GET /api/payment-terms/{id}) the invoice is "
+            "tied to, which its due date and discount follow; null when it "
+            "is tied to none."
+        ),
+    )
     customer_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @field_serializer("last_emailed_at")
+    def _last_emailed_at(self, value):
+        # The log's stamps are naive UTC. Written with "+00:00", the way
+        # /api/email-log writes the same send's sent_at (#811), so a browser
+        # does not read it as local time.
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()

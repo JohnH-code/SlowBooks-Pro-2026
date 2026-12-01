@@ -44,9 +44,28 @@
  *     "inline" wouldn't help) is read straight off disk by Python and
  *     copied to the user's Downloads folder, since the desktop app and
  *     the file are already on the same machine.
- *   - An HTML response (print-preview pages) is handed to
- *     open_document_html(), which opens it in a new native window via
- *     pywebview's html= parameter.
+ *   - A print or print-preview sheet (a GET under /api/ ending in /print
+ *     or /print-preview) opens at a real address (#823): this page asks
+ *     the server for a one-time token (POST /api/print-tokens, under this
+ *     page's own sign-in, which the sheet inherits), and
+ *     open_document_url() opens http://127.0.0.1:<port>/print/<token> in a
+ *     new native window. The token is the permission, so the window needs
+ *     no cookie (the failure of attempt 2 above); it serves once, within a
+ *     minute. The print dialog's footer then prints that short address and
+ *     the sheet's title, not the data: string an html= window has, and
+ *     relative links and assets in the sheet resolve as in a browser.
+ *   - On a Mac a document's Print (a /print-preview sheet: an invoice, an
+ *     estimate, a bill, Print all) and a report's Print (a /print sheet
+ *     with its PDF beside it, #1040) print the PDF instead
+ *     (#1030): WebKit ignores the footer's keep-together rules, so a
+ *     document ending near a sheet's foot printed one more sheet with only
+ *     its footer, or nothing; WeasyPrint's PDF is right. The PDF is at the
+ *     sheet's address with /pdf for /print-preview, and
+ *     print_document_pdf() opens the Mac's print panel on it. Windows and
+ *     Linux print the sheet as before (Chromium honours the rules).
+ *   - Any other HTML response, or a sheet whose address cannot be made, is
+ *     handed to open_document_html(), which opens it in a new native
+ *     window via pywebview's html= parameter.
  *   - A PDF response is base64-encoded and handed to open_document_pdf(),
  *     which saves it under Documents/SlowBooks Pro and opens it from there
  *     (file:// needs no auth at all) in a window of its own, under a
@@ -157,8 +176,8 @@
     // My Preferences sets too, so there are not two zooms that multiply.
     // The size is kept per computer and applied from <head> on every page,
     // in a browser too; only the keys and the wheel are the desktop's.
-    // A document window (print preview, PDF) is its own page with no origin
-    // and no shim, so only pywebview's own wheel zoom reaches it.
+    // A document window (print preview, PDF) is its own page with no shim,
+    // so only pywebview's own wheel zoom reaches it.
     function textSize() {
         return window.SlowbooksTextSize || null;
     }
@@ -217,6 +236,9 @@
 
     window.SlowbooksDesktop = {
         saveFile: saveFile,
+        // the print sheet a URL names, as POST /api/print-tokens takes it,
+        // or null (#823)
+        printSheet: printSheet,
         // whether this page is in the desktop window: there Ctrl+F (⌘F)
         // finds with the app's search, there being no browser find bar
         // to fall through to (#695)
@@ -240,44 +262,107 @@
         return m ? decodeURIComponent(m[1]) : null;
     }
 
-    // A Print button (an invoice's print preview, a cheque): print the
-    // document's PDF with the system Print dialog. The print-preview page in
-    // a window of its own had no way to reach a printer.
-    function printPdfUrl(url) {
+    // A print sheet of this app: the server makes one-time addresses for
+    // these and nothing else (app/routes/print_tokens.py). A check prints
+    // as a PDF on the stock, so /api/checks/print takes the PDF path.
+    const PRINT_SHEET_RE = /^\/api(\/[A-Za-z0-9_-]+)+\/(print|print-preview)$/;
+    function printSheet(url) {
         try {
             const u = new URL(url, window.location.href);
-            if (/\/print-preview$/.test(u.pathname)) {
-                u.pathname = u.pathname.replace(/\/print-preview$/, '/pdf');
-                return u.pathname + u.search;
-            }
-            if (u.pathname === '/api/checks/print') return u.pathname + u.search;
-        } catch (e) { /* not a URL */ }
-        return null;
+            if (!PRINT_SHEET_RE.test(u.pathname) || /^\/api\/checks\//.test(u.pathname)) return null;
+            return { path: u.pathname, query: u.search.replace(/^\?/, '') };
+        } catch (e) {
+            return null;
+        }
     }
 
-    async function printViaBridge(pdfUrl) {
+    // Open a print sheet at its one-time address (#823). True when the
+    // window opened; false sends the caller down the fetch path, which
+    // opens the sheet as before or says what refused it.
+    async function openPrintAddress(url) {
         const api = window.pywebview && window.pywebview.api;
-        if (!api || !api.print_document_pdf) return false;
+        const sheet = printSheet(url);
+        if (!sheet || !api || !api.open_document_url) return false;
+        let data;
+        try {
+            const res = await fetch('/api/print-tokens', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-Slowbooks-Desktop': '1' },
+                body: JSON.stringify(sheet),
+            });
+            if (!res.ok) return false;
+            data = await res.json();
+        } catch (e) {
+            return false;
+        }
+        if (!data || !data.token) return false;
+        const address = window.location.origin + '/print/' + encodeURIComponent(data.token);
+        let result;
+        try {
+            result = await api.open_document_url('SlowBooks Pro 2026', address);
+        } catch (e) {
+            return false;
+        }
+        return !!(result && result.success);
+    }
+
+    // On a Mac a document's Print prints its saved PDF (#1030): WebKit ignores
+    // break-before: avoid and break-inside: avoid, so a document whose last
+    // rows ended near a sheet's foot printed one more sheet carrying only
+    // its footer, or nothing (2.32.0 gate, NEW-255); the PDF, drawn by
+    // WeasyPrint, keeps the footer with the block before it. Every
+    // /print-preview sheet has its PDF at /pdf with the same query, and so
+    // has every report's /print (#1040: a customer statement prints by a
+    // report's path, and still printed a blank sheet). A sheet with no PDF
+    // beside it (the Budgets sheets) answers no PDF and prints as before.
+    // True when the panel opened; false and the sheet prints as before,
+    // which is also how Windows and Linux print (the bridge answers
+    // unsupported there, and the PDF is never fetched for them).
+    const IS_MAC = /Mac/.test(navigator.platform || '') || /Macintosh/.test(navigator.userAgent || '');
+    function documentPdfUrl(url) {
+        // John's build: a cheque's Print prints its PDF on the stock too
+        try {
+            const u = new URL(url, window.location.href);
+            if (u.pathname === '/api/checks/print') return u.pathname + u.search;
+        } catch (e) { /* not a URL */ }
+        const sheet = printSheet(url);
+        if (!sheet) return null;
+        return sheet.path.replace(/\/(print-preview|print)$/, '/pdf') + (sheet.query ? '?' + sheet.query : '');
+    }
+    async function printDocumentPdf(url) {
+        const api = window.pywebview && window.pywebview.api;
+        if (!IS_MAC || !api || !api.print_document_pdf) return false;
+        const pdfUrl = documentPdfUrl(url);
+        if (!pdfUrl) return false;
         let response;
         try {
-            response = await fetch(pdfUrl, { credentials: 'same-origin', headers: { 'X-Slowbooks-Desktop': '1' } });
-        } catch (e) { return false; }
-        if (!response.ok || !(response.headers.get('Content-Type') || '').toLowerCase().includes('pdf')) return false;
-        const title = filenameFromDisposition(response.headers.get('Content-Disposition') || '', 'Document.pdf');
-        const base64 = arrayBufferToBase64(await response.arrayBuffer());
-        if (typeof toast === 'function') toast('Opening the Print dialog…');
-        const result = await api.print_document_pdf(title, base64, 'Documents');
-        if (result && result.success) {
-            if (result.note && typeof toast === 'function') toast(result.note, 'info');
-        } else if (typeof toast === 'function') {
-            toast('Could not print: ' + ((result && result.error) || 'unknown error'), 'error');
+            response = await fetch(pdfUrl, {
+                credentials: 'same-origin',
+                headers: { 'X-Slowbooks-Desktop': '1' },
+            });
+        } catch (e) {
+            return false;
         }
-        return true;
+        const type = (response.headers.get('Content-Type') || '').toLowerCase();
+        if (!response.ok || !type.includes('pdf')) return false;
+        const title = filenameFromDisposition(response.headers.get('Content-Disposition') || '', 'document.pdf');
+        let result;
+        try {
+            result = await api.print_document_pdf(title, arrayBufferToBase64(await response.arrayBuffer()));
+        } catch (e) {
+            return false;
+        }
+        if (result && result.success) return true;
+        if (result && result.error && !result.unsupported && typeof toast === 'function') {
+            toast('Could not print the PDF: ' + result.error, 'error');
+        }
+        return false;
     }
 
     async function openSameOriginUrl(url) {
-        const printUrl = printPdfUrl(url);
-        if (printUrl && await printViaBridge(printUrl)) return;
+        if (await printDocumentPdf(url)) return;
+        if (await openPrintAddress(url)) return;
         let response;
         try {
             response = await fetch(url, {
@@ -352,7 +437,8 @@
             return;
         }
 
-        // Anything else (print-preview HTML, etc.)
+        // Anything else: an HTML page with no one-time address (see
+        // openPrintAddress), shown from the HTML in hand
         const html = await response.text();
         if (window.pywebview && window.pywebview.api && window.pywebview.api.open_document_html) {
             await window.pywebview.api.open_document_html('SlowBooks Pro 2026', html);

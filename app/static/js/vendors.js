@@ -218,7 +218,7 @@ const VendorsPage = {
 
         // The page's own address (#/vendors/3, App.routes): Back from a
         // report opened below returns here, a reload keeps the page.
-        openModal(`Vendor — ${vendor.name}`, html);
+        openModal(`Vendor — ${vendor.name}`, html + (typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('vendor', vendor.id)));
         App.documentAddress(`#/vendors/${vendor.id}`);  // after the dialog: it marks it as its own
     },
 
@@ -423,11 +423,10 @@ const VendorsPage = {
                         <input name="account_number" value="${escapeHtml(v.account_number || '')}"></div>
                     <div class="form-group"><label>Default Expense or COGS Account</label>
                         <select name="default_expense_account_id" onchange="VendorsPage.bankRuleAccountChanged(this)"><option value="">-- None --</option>${acctOpts}</select></div>
-                    <div class="form-group"><label for="vendor-bank-rule">Bank feed</label>
+                    <div class="form-group"><label for="vendor-bank-rule">Bank feed ${hint(v.default_expense_account_id ? 'A bank rule: a statement line whose payee has this vendor\'s name is categorised to that account and added for this vendor.' : 'Choose the default account first.', 'Bank feed', 'vendor-bank-rule-hint')}</label>
                         <label style="font-weight:normal; display:flex; gap:6px; align-items:flex-start;">
                             <input type="checkbox" id="vendor-bank-rule" name="bank_feed_rule" value="true" ${v.bank_feed_rule ? 'checked' : ''} ${v.default_expense_account_id ? '' : 'disabled'} aria-describedby="vendor-bank-rule-hint">
-                            <span>Lines from this payee post to the default account</span></label>
-                        <div id="vendor-bank-rule-hint" class="form-hint" style="font-size:11px; color:var(--gray-500);">${v.default_expense_account_id ? 'A bank rule: a statement line whose payee has this vendor\'s name is categorised to that account and added for this vendor.' : 'Choose the default account first.'}</div></div>
+                            <span>Lines from this payee post to the default account</span></label></div>
                     ${id ? `<div class="form-group"><label>Status</label>
                         <select name="is_active" title="An inactive vendor keeps its history but leaves the pickers on bills, expenses and orders">
                             <option value="true" ${v.is_active !== false ? 'selected' : ''}>Active</option>
@@ -552,13 +551,12 @@ const VendorsPage = {
     // The bank-feed box needs the default account it posts to (#493).
     bankRuleAccountChanged(sel) {
         const box = document.getElementById('vendor-bank-rule');
-        const hint = document.getElementById('vendor-bank-rule-hint');
         if (!box) return;
         box.disabled = !sel.value;
         if (!sel.value) box.checked = false;
-        if (hint) hint.textContent = sel.value
+        Hints.setText('vendor-bank-rule-hint', sel.value
             ? "A bank rule: a statement line whose payee has this vendor's name is categorised to that account and added for this vendor."
-            : 'Choose the default account first.';
+            : 'Choose the default account first.');
     },
 
     _confirmDuplicate(formEl, id, data, duplicates) {
@@ -704,7 +702,27 @@ const VendorQuickAdd = {
         const change = `VendorQuickAdd.selected('${id}');${onchange}`;
         return `
             <select name="vendor_id" id="${id}" ${required ? 'required' : ''} onchange="${change}">
-                <option value="">Select...</option><option value="${this.NEW}">+ New Vendor</option>${opts}</select>
+                <option value="">Select...</option><option value="${this.NEW}">+ New Vendor</option>${opts}</select>${this.panel(id)}`;
+    },
+
+    // A sign-in that can't add a vendor (read-only, an accountant's) is not
+    // offered "+ New Vendor": the server would refuse the save.
+    canAdd() {
+        return !(typeof App !== 'undefined' && App && typeof App.isLocked === 'function' && App.isLocked());
+    },
+
+    // The "+ New Vendor" choice for a page that draws its own select (the
+    // bank rule form, #1221), or nothing for a sign-in that can't add.
+    // explicit: a type-ahead box takes it only when it is chosen, never as
+    // what an unmatched name falls to (combobox.js, data-explicit).
+    option({ explicit = false } = {}) {
+        if (!this.canAdd()) return '';
+        return `<option value="${this.NEW}"${explicit ? ' data-explicit' : ''}>+ New Vendor</option>`;
+    },
+
+    // The quick-add box under the select: the name and Save/Cancel.
+    panel(id) {
+        return `
             <div id="${id}-new" style="display:none; margin-top:8px; padding:8px; border:1px solid var(--gray-300); border-radius:4px; background:var(--primary-light);">
                 <div style="font-weight:700; font-size:11px; margin-bottom:6px;">Quick Add Vendor</div>
                 <input id="${id}-new-name" placeholder="Name *" aria-label="Vendor name" aria-required="true" style="width:100%; margin-bottom:4px;">
@@ -749,8 +767,13 @@ const VendorQuickAdd = {
         return null;
     },
 
+    // The last vendor each picker made or took ({id, name, added}), by the
+    // select's id: a form can tell a vendor its own Save made (#1221).
+    made: {},
+
     async _create(id, name) {
         let vendor;
+        let added = true;
         try {
             vendor = await API.post('/vendors', { name });
         } catch (err) {
@@ -759,8 +782,10 @@ const VendorQuickAdd = {
             const dupes = err.status === 409 && err.detail && err.detail.duplicates;
             if (!dupes || !dupes.length) throw err;
             vendor = dupes[0];
+            added = false;
             toast(`Using existing vendor "${vendor.name}"`);
         }
+        this.made[id] = { id: vendor.id, name: vendor.name, added };
         const sel = $(`#${id}`);
         if (sel) {
             if (!sel.querySelector(`option[value="${vendor.id}"]`)) {

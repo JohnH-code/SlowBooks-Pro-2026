@@ -683,10 +683,10 @@ def test_the_migration_seeds_the_list_from_the_terms_in_use(tmp_path):
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
     cfg.attributes["database_url"] = "sqlite:///" + db.as_posix()
     script = ScriptDirectory.from_config(cfg)
-    # John's build: its own merge revision (d2e3f4a5b6c8) is the head, on
-    # top of 2.31.14's (token payroll and imports, #755)
-    assert "f3b9d2e6a1c7" in script.get_revision("d2e3f4a5b6c8").down_revision
-    assert script.get_heads() == ["d2e3f4a5b6c8"]
+    # John's build: its own merge revision (e3f4a5b6c7d9) is the head, on
+    # top of 2.32.0's (the estimate void, #1128) and John's earlier one
+    assert "c1128e5a7d0f" in script.get_revision("e3f4a5b6c7d9").down_revision
+    assert script.get_heads() == ["e3f4a5b6c7d9"]
     assert script.get_revision("e5c1a7d3f9b2").down_revision == "95209e8d293c"
 
     command.upgrade(cfg, "95209e8d293c")

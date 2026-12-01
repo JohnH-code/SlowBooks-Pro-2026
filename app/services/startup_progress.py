@@ -9,7 +9,8 @@ to launcher.log, and the launcher keeps waiting for as long as that file
 keeps changing, showing the text in the company picker.
 
 The file holds the job's label, "done" and "total" where there is a count,
-the server's pid and the time of the write. Nothing is written when the
+the server's pid and the time of the write; a start-up that refuses the
+file (#769) writes its sentence as "error" instead. Nothing is written when the
 data folder is not set (a plain uvicorn run, the tests).
 """
 
@@ -72,14 +73,66 @@ def report(label: str, done: int | None = None, total: int | None = None) -> Non
         pass
 
 
-def clear(path: Path | None = None) -> None:
-    """Remove the file: the jobs are done, or a new server is starting."""
+def refuse(reason: str, path: Path | None = None) -> None:
+    """Record why the start-up will not open the company file (#769: a file
+    from before 2.29.0). The launcher's wait reads it and names it as the
+    reason, instead of waiting out its timeout. Never raises."""
+    path = path or progress_path()
+    if path is None:
+        return
+    state = {
+        "label": None,
+        "error": reason,
+        "pid": os.getpid(),
+        "updated": time.time(),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def reason(state: dict | None) -> str:
+    """The sentence a refused start-up recorded, or ""."""
+    if not state or not state.get("error"):
+        return ""
+    return str(state["error"])
+
+
+# On Windows a file another process has open (the launcher reading the
+# note) cannot be deleted: the delete is tried again this many times, this
+# far apart, before the note is emptied in place instead (#813).
+CLEAR_TRIES = 5
+CLEAR_PAUSE = 0.1
+
+
+def clear(path: Path | None = None, sleep=time.sleep) -> None:
+    """Remove the file: the jobs are done, or a new server is starting.
+    Never raises. A delete refused while a reader holds the file (Windows)
+    is retried; if it is still refused, the file is written empty of any
+    label or refusal, so no reader shows a job that is over (2.31.6 gate,
+    #813: the OSError was swallowed and the note was left behind)."""
     path = path or progress_path()
     _last.update(label=None, at=0.0)
     if path is None:
         return
+    for attempt in range(CLEAR_TRIES):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < CLEAR_TRIES:
+                sleep(CLEAR_PAUSE)
     try:
-        path.unlink()
+        path.write_text(
+            json.dumps({"label": None, "pid": os.getpid(), "updated": time.time()}),
+            encoding="utf-8",
+        )
     except OSError:
         pass
 

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.routes import reports
-from app.routes._print import PRINT_SCRIPT
+from app.routes._print import PRINT_SCRIPT, print_html
 from app.services import pdf_service
 from tests.test_reconciliation_report import completed  # noqa: F401  fixture
 
@@ -44,6 +44,7 @@ TITLES = {
     "/api/reports/pledges/print": "Pledge Report",
     "/api/reports/possible-duplicates/print": "Possible Duplicates",
     "/api/reports/sales-by-item/print": "Sales by Item",
+    "/api/reports/income-by-customer/print": "Income by Customer",
     "/api/reports/purchases-by-item/print": "Purchases by Item",
     "/api/reports/profit-loss-detail/print": "Profit &amp; Loss Detail",
     "/api/reports/wip-schedule/print": "WIP Schedule",
@@ -58,6 +59,11 @@ TITLES = {
     "/api/reports/job-cost-by-vendor/print": "Job Cost by Vendor",
     "/api/reports/job-profitability/print": "Job Profitability",
     "/api/reports/job-budget-vs-actual/print": "Job Budget vs Actual",
+    "/api/reports/sales-tax/print": "Sales Tax Report",
+    "/api/reports/books-check/print": "Books Check",
+    "/api/reports/ar-aging/print": "Accounts Receivable Aging",
+    "/api/reports/ap-aging/print": "Accounts Payable Aging",
+    "/api/reports/estimate-closing-rate/print": "Estimate Closing Rate: by customer",
     RECON: "Reconciliation Summary",
 }
 
@@ -65,6 +71,7 @@ TITLES = {
 # The construction reports that read only an as-of date, and answer 409 to a
 # company that is not in construction mode.
 AS_OF_ONLY = {
+    "/api/reports/books-check/print",
     "/api/reports/wip-schedule/print",
     "/api/reports/cost-to-complete/print",
     "/api/reports/cost-to-complete-forecast/print",
@@ -105,6 +112,9 @@ def urls(client, seed_accounts, seed_customer, completed):  # noqa: F811
             qs = "?as_of_date=2026-09-30"
         if path in AS_OF_ONLY:
             qs = "?as_of=2026-12-31"
+        if "-aging/" in url:
+            # the agings refuse a filter they do not read, by name
+            qs = "?as_of_date=2026-09-30"
         base = url[: -len("/print")]
         out[path] = (base + "/print" + qs, base + "/pdf" + qs)
     return out
@@ -138,10 +148,9 @@ def test_each_print_page_is_the_pdfs_html_with_the_print_script(client, urls, re
         assert page.headers["content-type"].startswith("text/html"), print_url
         assert PRINT_SCRIPT in page.text, print_url
         assert TITLES[path] in page.text, print_url
-        # the same rendering as the PDF, the script added
-        assert page.text == rendered[0].replace(
-            "</body>", PRINT_SCRIPT + "</body>", 1
-        ), print_url
+        # the same rendering as the PDF, the print shell added (the script,
+        # and the footer in the flow, #1025)
+        assert page.text == print_html(rendered[0]), print_url
         # the print page renders no PDF
         assert len(rendered) == 1, print_url
 

@@ -33,7 +33,7 @@ def _text(fragment: str) -> str:
 
 
 def _rows(page: str) -> list[list[str]]:
-    body = page.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+    body = page.split("<tbody>", 1)[1].split("</table>", 1)[0]
     return [
         [_text(td) for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
         for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", body, re.S)
@@ -71,7 +71,7 @@ def _seed(client, accounts, year=2026):
             "date": f"{year}-03-15",
             "description": "March sales",
             "lines": [
-                {"account_id": accounts["1100"].id, "debit": "750.00", "credit": "0"},
+                {"account_id": accounts["1000"].id, "debit": "750.00", "credit": "0"},
                 {"account_id": accounts["4000"].id, "debit": "0", "credit": "750.00"},
             ],
         },

@@ -26,7 +26,8 @@ const CCChargesPage = {
                     <td>${escapeHtml(c.card_account_name || '')}</td>
                     <td>${escapeHtml(c.reference || '')}</td>
                     <td class="amount">${formatCurrency(c.amount)}</td>
-                    <td>${c.kind === 'expense'
+                    <td style="text-decoration:none;">${c.kind === 'expense' ? '' : `<button class="btn btn-sm btn-secondary" onclick="CCChargesPage.showFiles(${c.id})">Files</button>`}
+                        ${c.kind === 'expense'
                         ? `<button class="btn btn-sm btn-secondary" onclick="ExpensesPage.showDetail(${c.id})">View</button>${voided ? '' : ` <button data-destructive class="btn btn-sm btn-secondary" onclick="ExpensesPage.void(${c.id})">Void</button>`}`
                         : (voided ? '' : `<button data-destructive class="btn btn-sm btn-secondary" onclick="CCChargesPage.voidCharge(${c.id})">Void</button>`)}</td>
                 </tr>`;
@@ -45,15 +46,19 @@ const CCChargesPage = {
         ]);
         // Expense and cost-of-goods accounts (W-L18): a card buys materials too.
         const accounts = PurchaseAccounts.withBalanceSheet(allAccounts, ...keepIds);  // and the balance-sheet accounts (#766)
-        const cardOpts = cards.filter(a => a.bank_kind === 'credit_card').map(a =>
-            `<option value="${a.id}" ${a.account_number === '2100' ? 'selected' : ''}>${accountLabel(a)}</option>`
+        const cardList = cards.filter(a => a.bank_kind === 'credit_card');
+        // the card the last charge went on, for a statement's batch (#1011)
+        const startCard = CCChargesPage._cardStart(cardList, CCChargesPage._lastCard);
+        const cardOpts = cardList.map(a =>
+            `<option value="${a.id}" ${String(a.id) === startCard ? 'selected' : ''}>${accountLabel(a)}</option>`
         ).join('');
         const classGroup = await classFormGroupHtml();
         const jobGroup = await jobFormGroupHtml(null);
         const acctOpts = PurchaseAccounts.options(accounts);
+        PendingFiles.reset();  // files attached before the first save (#796)
 
         openModal('Enter Credit Card Charge', `
-            <form onsubmit="CCChargesPage.save(event)">
+            <form onsubmit="CCChargesPage.save(event)" onkeydown="CCChargesPage._keys(event)">
                 <div class="form-grid">
                     <div class="form-group"><label>Date *</label>
                         <input name="date" type="date" required value="${todayISO()}"></div>
@@ -71,11 +76,37 @@ const CCChargesPage = {
                     <div class="form-group full-width"><label>Memo</label>
                         <textarea name="memo"></textarea></div>
                 </div>
+                ${PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Charge</button>
+                    <button type="submit" class="btn btn-primary" data-write data-save-new
+                        title="Save this charge and start the next one on the same card (Ctrl+Enter)" aria-keyshortcuts="Control+Enter">Save &amp; New</button>
                 </div>
-            </form>`);
+            </form>`, { onClose: () => PendingFiles.discard() });
+    },
+
+    // The card a statement's charges go on, picked once for the batch
+    // (#1011): kept for the session, and the picker starts on it while it is
+    // still one of the active cards; else on 2100 as before, else the first.
+    _lastCard: null,
+    _cardStart(cards, last) {
+        const list = cards || [];
+        if (last != null && list.some(a => String(a.id) === String(last))) return String(last);
+        const usual = list.find(a => a.account_number === '2100');
+        return usual ? String(usual.id) : (list.length ? String(list[0].id) : '');
+    },
+
+    // Ctrl+Enter is Save & New (#1011), as on Quick Entry; a sign-in that
+    // can't save has the button hidden (data-write) and the keys do nothing.
+    _keys(e) {
+        if (!(e.ctrlKey && e.key === 'Enter') || e.altKey || e.metaKey || e.shiftKey) return;
+        const form = e.currentTarget;
+        const more = form && form.querySelector ? form.querySelector('[data-save-new]') : null;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!more || more.disabled || more.classList.contains('hidden')) return;
+        form.requestSubmit(more);
     },
 
     // Edit from a report line (#689): the form filled in with the charge
@@ -100,14 +131,22 @@ const CCChargesPage = {
         Replace.set(form, 'job_id', entry.job_id || '');
         if (spent.function) Replace.set(form, 'function', spent.function);
         Replace.mark(form, 'cc_charge', id);
+        // an edit keeps its own card and is one charge: no Save & New (#1011)
+        form.querySelector('[data-save-new]')?.remove();
     },
 
     async save(e) {
         e.preventDefault();
         const form = e.target;
-        if (!(await TxnWarn.ok(form))) return;
-        if (!(await ClassWarn.ok(form))) return;
+        const replacing = typeof Replace !== 'undefined' && Replace.replacing(form);
+        // Save & New (#1011): the same charge, then a blank form for the next
+        const andNew = !replacing && !!(e.submitter && e.submitter.hasAttribute && e.submitter.hasAttribute('data-save-new'));
+        // one save at a time: Ctrl+Enter pressed twice posts one charge
+        if (CCChargesPage._saving) return;
+        CCChargesPage._saving = true;
         try {
+            if (!(await TxnWarn.ok(form))) return;
+            if (!(await ClassWarn.ok(form))) return;
             const r = await API.post('/cc-charges' + (typeof Replace === 'undefined' ? '' : Replace.suffix(form)), {
                 date: form.date.value,
                 payee: form.payee.value || null,
@@ -119,11 +158,87 @@ const CCChargesPage = {
                 class_id: classIdFromForm(form),
                 ...Nonprofit.formPayload(form),
                 job_id: jobIdFromForm(form),
+                pending_attachments: PendingFiles.ids(),
             });
-            if ((typeof Replace !== 'undefined' && Replace.replacing(form))) toastPosted(`Charge voided and replaced by charge #${r.transaction_id}`);
-            else toastPosted('Credit card charge recorded');
+            PendingFiles.saved();
+            if (replacing) toastPosted(`Charge voided and replaced by charge #${r.transaction_id}`);
+            else {
+                toastPosted('Credit card charge recorded');
+                CCChargesPage._lastCard = form.card_account_id.value;
+            }
+            const date = form.date.value;
             closeModal();
-            App.navigate('#/cc-charges');
+            await App.navigate('#/cc-charges');
+            if (andNew) {
+                // a blank form on the same card, the date kept
+                await CCChargesPage.showForm();
+                const box = document.querySelector('#modal-body form [name="date"]');
+                if (box && date) box.value = date;
+            }
+        } catch (err) {
+            toast(err.message, 'error');
+        } finally {
+            CCChargesPage._saving = false;
+        }
+    },
+    _saving: false,
+
+    // A charge's receipts (#796): the files attached when it was entered,
+    // and any added since. A void charge keeps them.
+    async showFiles(id) {
+        openModal('Credit Card Charge — Attachments', `
+            <div id="cc-attachments-list" style="margin-bottom:8px; font-size:11px;">Loading...</div>
+            <div style="display:flex; gap:6px; align-items:center;">
+                <input type="file" id="cc-attach-file" aria-label="File to attach" style="font-size:11px;">
+                <button class="btn btn-sm btn-secondary" onclick="CCChargesPage.uploadAttachment(${Number(id)})">Attach</button>
+            </div>
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('cc_charge', id)}
+            <div class="form-actions">
+                <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
+            </div>`);
+        await CCChargesPage.loadAttachments(id);
+    },
+
+    async loadAttachments(id) {
+        const el = $('#cc-attachments-list');
+        if (!el) return;
+        try {
+            const attachments = await API.get(`/attachments/cc_charge/${id}`);
+            if (attachments.length === 0) {
+                el.innerHTML = '<span style="color:var(--text-muted);">No attachments</span>';
+            } else {
+                el.innerHTML = attachments.map(a =>
+                    `<div style="display:flex; flex-wrap:wrap; align-items:center; gap:0 8px; padding:2px 0;">
+                        ${a.missing ? `<span>${escapeHtml(a.filename)}</span>` : `<a href="/api/attachments/download/${a.id}" target="_blank">${escapeHtml(a.filename)}</a>`}
+                        ${a.file_size == null ? '' : `<span style="color:var(--gray-400);">(${formatFileSize(a.file_size)})</span>`}
+                        <button data-destructive aria-label="Delete attachment" class="btn btn-sm btn-danger" onclick="CCChargesPage.deleteAttachment(${a.id},${Number(id)})" style="padding:0 4px; font-size:10px;">X</button>
+                        ${storedFileNote(a)}
+                    </div>`
+                ).join('');
+            }
+        } catch (e) { el.innerHTML = ''; }
+    },
+
+    async uploadAttachment(id) {
+        const fileInput = $('#cc-attach-file');
+        if (!fileInput?.files[0]) { toast('Select a file first', 'error'); return; }
+        const formData = new FormData();
+        formData.append('file', fileInput.files[0]);
+        try {
+            const resp = await fetch(`/api/attachments/cc_charge/${id}`, { method: 'POST', body: formData });
+            if (!resp.ok) throw new Error(await API.responseError(resp, 'Upload failed'));
+            toast('Attachment uploaded');
+            fileInput.value = '';
+            CCChargesPage.loadAttachments(id);
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    async deleteAttachment(attachmentId, id) {
+        if (!confirm('Delete this attachment?')) return;
+        try {
+            await API.del(`/attachments/${attachmentId}`);
+            toast('Attachment deleted');
+            CCChargesPage.loadAttachments(id);
         } catch (err) { toast(err.message, 'error'); }
     },
 

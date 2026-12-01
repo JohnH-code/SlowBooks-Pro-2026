@@ -1,5 +1,5 @@
 /**
- * Slowbooks Pro 2026 — Auth overlay (Phase 9.7)
+ * SlowBooks Pro 2026 — Auth overlay (Phase 9.7)
  *
  * Injects a full-screen login/setup overlay when the API returns 401, or
  * when /api/auth/status reports first-time setup is needed.
@@ -76,7 +76,10 @@
             "style",
             "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.85);" +
                 "display:flex;align-items:flex-start;justify-content:center;" +
-                "padding:48px 16px;overflow-y:auto;" +
+                // the margins shrink with Text size (--ui-scale, style.css)
+                // so the form, which grows, still fits the window at 150%
+                // with Forgot your password? open (#813)
+                "padding:calc(48px / var(--ui-scale, 1)) 16px;overflow-y:auto;" +
                 "font-family:system-ui,-apple-system,Segoe UI,sans-serif;"
         );
         root.innerHTML = innerHTML;
@@ -195,6 +198,9 @@
     let usernames = [];
     // Several companies on one server (#358): the sign-in screen asks which.
     let companies = [];
+    // The company's own logo (2.32.0), from /api/auth/status: there only
+    // when the company turned "Show the company logo in SlowBooks Pro" on.
+    let companyLogo = "";
 
     function rememberedUsername() {
         try { return sessionStorage.getItem(SWITCH_USERNAME_KEY) || ""; } catch (e) { return ""; }
@@ -309,18 +315,33 @@
         );
     }
 
+    // The logo of the company this screen signs in to, above its name: an
+    // <img> of the address the status gave (the server's own route, which
+    // serves nothing but that image), never the image's markup. None when
+    // the status gave none: not opted in, no logo, or a company that
+    // cannot be opened now. Put away if it fails to load (wireLogin).
+    function companyLogoHTML() {
+        if (!/^\/api\/auth\/company-logo\?[A-Za-z0-9=&._%-]+$/.test(companyLogo)) return "";
+        return (
+            '<img id="auth-company-logo" src="' + escapeText(companyLogo) + '" alt="' +
+            escapeText(existingCompany.name || "Company logo") + '" ' +
+            'style="display:block;width:200px;max-width:100%;height:64px;object-fit:contain;object-position:left center;margin:0 0 12px;">'
+        );
+    }
+
     function loginViewHTML() {
         // Name the books: with several companies on one machine, "Unlock
-        // Slowbooks" did not say whose password it wanted (explore 2.17.3,
+        // SlowBooks" did not say whose password it wanted (explore 2.17.3,
         // macbase1 F2).
         const name = existingCompany.name;
         return (
             '<form id="auth-form" ' +
-            'style="background:#fff;color:#111;padding:32px 28px;border-radius:8px;' +
+            'style="background:#fff;color:#111;padding:calc(32px / var(--ui-scale, 1)) 28px;border-radius:8px;' +
             'min-width:340px;max-width:400px;width:100%;' +
             'box-shadow:0 20px 60px rgba(0,0,0,0.4);">' +
+            companyLogoHTML() +
             '<h2 id="auth-title" style="margin:0 0 6px;font-size:20px;">' +
-            (name ? "Unlock " + escapeText(name) : "Unlock Slowbooks") +
+            (name ? "Unlock " + escapeText(name) : "Unlock SlowBooks") +
             "</h2>" +
             '<p style="margin:0 0 20px;color:#555;font-size:13px;line-height:1.5;">' +
             (multiUser
@@ -426,21 +447,9 @@
         }
         if (!link || !panel) return;
         const ask = "Ask an administrator to reset it under Settings, Users.";
-        link.addEventListener("click", async function () {
-            const showing = panel.hidden;
-            panel.hidden = !showing;
-            link.setAttribute("aria-expanded", showing ? "true" : "false");
-            if (!showing) return;
+        const fill = function (offer) {
             let message = (forgot && forgot.message) || ask;
-            let offer = false;
-            if (forgotOffersReset()) {
-                // only the app's own window has the bridge; a browser at
-                // the same address is told where to go instead
-                panel.innerHTML = "";
-                offer = !!(await windowCanReset());
-                if (panel.hidden) return;
-                if (!offer) message = forgot.elsewhere || ask;
-            }
+            if (forgotOffersReset() && !offer) message = forgot.elsewhere || ask;
             panel.innerHTML = '<span id="auth-forgot-text">' + escapeText(message) + "</span>" +
                 (offer ? "<br>" + resetButtonHTML("auth-reset-here") : "");
             const here = panel.querySelector("#auth-reset-here");
@@ -448,6 +457,25 @@
                 here.addEventListener("click", function () { renderReset(onSuccess); });
                 here.focus();
             }
+        };
+        link.addEventListener("click", function () {
+            const showing = panel.hidden;
+            panel.hidden = !showing;
+            link.setAttribute("aria-expanded", showing ? "true" : "false");
+            if (!showing) return;
+            if (!forgotOffersReset()) { fill(false); return; }
+            // only the app's own window has the bridge; a browser at the
+            // same address is told where to go instead. That sentence shows
+            // at once rather than after the wait for a bridge a browser
+            // never gets (up to five seconds, #813); the reset is offered
+            // in its place should the bridge arrive (the Mac app's comes
+            // after the page).
+            const api = bridgeNow("reset_admin_password");
+            fill(!!api);
+            if (api || bridgeWaited) return;
+            windowCanReset().then(function (late) {
+                if (late && !panel.hidden && panel.isConnected) fill(true);
+            });
         });
     }
 
@@ -489,7 +517,7 @@
         }
         return (
             '<form id="auth-form" ' +
-            'style="background:#fff;color:#111;padding:32px 28px;border-radius:8px;' +
+            'style="background:#fff;color:#111;padding:calc(32px / var(--ui-scale, 1)) 28px;border-radius:8px;' +
             'min-width:340px;max-width:400px;width:100%;' +
             'box-shadow:0 20px 60px rgba(0,0,0,0.4);">' +
             '<h2 id="auth-title" style="margin:0 0 6px;font-size:20px;">Set a new administrator password</h2>' +
@@ -665,6 +693,8 @@
         const btn = overlay.querySelector("#auth-submit");
         wireCompanySelect(overlay, onSuccess);
         wireForgot(overlay, onSuccess);
+        const logo = overlay.querySelector("#auth-company-logo");
+        if (logo) logo.addEventListener("error", function () { logo.remove(); });
         (rememberedUsername() && userInput ? input : (userInput || input)).focus();
 
         form.addEventListener("submit", async function (e) {
@@ -717,10 +747,26 @@
             'style="background:#fff;color:#111;padding:28px 28px 24px;border-radius:8px;' +
             'min-width:380px;max-width:440px;width:100%;' +
             'box-shadow:0 20px 60px rgba(0,0,0,0.4);">' +
-            '<h2 style="margin:0 0 6px;font-size:22px;">Set up Slowbooks Pro 2026</h2>' +
-            '<p style="margin:0 0 8px;color:#555;font-size:13px;line-height:1.5;">' +
-            "Just enough to get you in. You can configure everything else later." +
-            "</p>" +
+            // The setup's teaching lines sit behind one tortoise beside its
+            // heading (#977): the lead, the Settings line and Legal entity.
+            '<div style="display:flex;align-items:center;gap:4px;margin:0 0 8px;">' +
+            '<h2 style="margin:0;font-size:22px;">Set up SlowBooks Pro 2026</h2>' +
+            hintList("Set up SlowBooks Pro 2026", [
+                { text: "Just enough to get you in. You can configure everything else later." },
+                {
+                    text:
+                        "You can add your address, phone, tax ID, payment defaults, " +
+                        "and integrations in Settings after you sign in.",
+                },
+                {
+                    name: "Legal entity",
+                    id: "entity_choice-hint",
+                    text:
+                        "Picks the tax return and the equity accounts (owner's equity and draw; partner capital; " +
+                        "common stock and shareholder distributions). You can change it in Settings.",
+                },
+            ]) +
+            "</div>" +
             existingNotice +
             // On a served host the setup form is one choice among the
             // companies, like the sign-in: a company nobody has set up yet,
@@ -781,10 +827,6 @@
             '<div id="auth-error" style="' +
             errorBoxStyle() +
             '"></div>' +
-            '<p style="margin:14px 0 0;color:#767676;font-size:12px;line-height:1.5;text-align:center;">' +
-            "You can add your address, phone, tax ID, payment defaults, " +
-            "and integrations in Settings after you sign in." +
-            "</p>" +
             "</form>"
         );
     }
@@ -813,13 +855,9 @@
         }).join("");
         return (
             '<label for="entity_choice" style="' + labelStyle() + '">Legal entity</label>' +
-            '<select id="entity_choice" name="entity_choice" style="' + inputStyle() + '">' +
+            '<select id="entity_choice" name="entity_choice" aria-describedby="entity_choice-hint" style="' + inputStyle() + '">' +
             options +
-            "</select>" +
-            '<div style="font-size:11px;color:#767676;margin-top:4px;line-height:1.4;">' +
-            "Picks the tax return and the equity accounts (owner's equity and draw; partner capital; " +
-            "common stock and shareholder distributions). You can change it in Settings." +
-            "</div>"
+            "</select>"
         );
     }
 
@@ -1013,7 +1051,7 @@
     // Single entry point used by api.js (on 401) and the DOMContentLoaded
     // handler. The view follows /api/auth/status: a company nobody has set
     // up yet opens on first-run setup, every other one on sign-in. (It used
-    // to open on "Unlock Slowbooks — enter your password" for a company that
+    // to open on "Unlock SlowBooks — enter your password" for a company that
     // had no password; the way on was a small link, or a wrong password —
     // explore 2.17.3, skytech M18 / macbase1 F1.) The cross-links still flip
     // between the two.
@@ -1037,6 +1075,7 @@
                 // start looking for the window's bridge now, so "Forgot your
                 // password?" has its answer by the time it is pressed
                 if (forgotOffersReset()) windowCanReset();
+                companyLogo = typeof status.company_logo_url === "string" ? status.company_logo_url : "";
                 existingCompany = {
                     name: status.company_name || "",
                     hasData: status.has_data === true,

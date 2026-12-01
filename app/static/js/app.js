@@ -58,13 +58,13 @@ const App = {
         '/reports/:view': { page: 'reports',         label: 'Report',             render: (view, query) => App.withDocument(() => ReportsPage.render(), () => ReportsPage.openView(view, query)) },
         '/settings':      { page: 'settings',        label: 'Company Settings',   render: () => SettingsPage.render() },
         '/iif':           { page: 'iif',             label: 'Interoperability',   render: () => IIFPage.render() },
-        '/quick-entry':   { page: 'quick-entry',     label: 'Quick Entry',        render: () => App.renderQuickEntry() },
+        '/quick-entry':   { page: 'quick-entry',     label: 'Quick Entry',        render: () => App.renderQuickEntry(), mount: () => () => PendingFiles.discard() },
         // Phase 1: Foundation
         '/audit':         { page: 'audit',           label: 'Audit Log',          render: () => AuditPage.render() },
         // Phase 2: Accounts Payable
         '/purchase-orders': { page: 'purchase-orders', label: 'Purchase Orders',  render: () => PurchaseOrdersPage.render() },
         '/bills':         { page: 'bills',           label: 'Bills',              render: () => BillsPage.render() },
-        '/bill-entry':    { page: 'bill-entry',      label: 'Bill Quick Entry',   render: () => BillQuickEntry.render() },
+        '/bill-entry':    { page: 'bill-entry',      label: 'Bill Quick Entry',   render: () => BillQuickEntry.render(), mount: () => BillQuickEntry.mount() },
         '/bills/:id':         { page: 'bills',      label: 'Bill',          document: true, render: (id) => App.withDocument(() => BillsPage.render(), () => BillsPage.view(id)) },
         '/bill-payments/:id': { page: 'bills',      label: 'Bill Payment',  document: true, render: (id) => App.withDocument(() => BillsPage.render(), () => BillsPage.viewPayment(id)) },
         '/credit-memos':  { page: 'credit-memos',    label: 'Credit Memos',       render: () => CreditMemosPage.render() },
@@ -125,8 +125,12 @@ const App = {
         // opened over the page in view (App.openOver): its list isn't drawn
         const over = App._openOver;
         App._openOver = null;
+        // the move this document belongs to (App.navigate): one overtaken
+        // while its list loaded opens nothing over the page moved to since
+        const seq = App._navSeq;
         const html = over ? '' : await list();
         setTimeout(() => {
+            if (App._overtaken(seq)) return;
             // the dialog about to open is the address's own, over the list
             // (App.dialogClosed) — or over the page it was opened from
             App._dialogUnder = over ? (location.hash || '#/') : App.pageUnder(location.hash);
@@ -272,18 +276,18 @@ const App = {
         if (typeof n === 'number' && n < App._nShown) history.forward(); else history.back();
     },
     isMac() { return typeof navigator !== 'undefined' && /Mac|iP(hone|ad|od)/.test(navigator.platform || ''); },
-    // The desktop window (desktop_shim.js), where Ctrl+F (⌘F) is the app's
-    // search; in a browser it stays the browser's find in page (#695).
+    // The desktop window (desktop_shim.js), where Ctrl+F (⌘F) opens Find
+    // on this screen (find.js); in a browser it stays the browser's find
+    // in page (#695).
     inDesktopShell() { return !!(window.SlowbooksDesktop && window.SlowbooksDesktop.inShell && window.SlowbooksDesktop.inShell()); },
-    // The search box names its keys to a screen reader: Ctrl+K (⌘K) and /,
-    // and Ctrl+F (⌘F) in the desktop window. Again once pywebview is ready,
-    // which on a Mac is after the page has drawn.
+    // The search box names its keys to a screen reader: Ctrl+K (⌘K) and /.
+    // Ctrl+F (⌘F) was one in the desktop window until the window had a
+    // find bar of its own; the bar's box names it now.
     labelSearchKeys() {
         const search = $('#global-search');
         if (!search) return;
         const mod = App.isMac() ? 'Meta' : 'Control';
-        const keys = [`${mod}+K`, ...(App.inDesktopShell() ? [`${mod}+F`] : []), '/'];
-        search.setAttribute('aria-keyshortcuts', keys.join(' '));
+        search.setAttribute('aria-keyshortcuts', `${mod}+K /`);
     },
     // What a toolbar button says about its shortcut: the hover reads
     // "Enter Bill (Alt+B)" — "(⌥B)" on a Mac, where Alt is Option — and a
@@ -751,10 +755,36 @@ const App = {
         return { path, query };
     },
 
+    // The last move wins. Two can be under way at once: the app's first
+    // page (App.init) still loading when a sidebar link, a shortcut or a
+    // save moves on, and whichever finished last was drawn, so a slow
+    // Dashboard landed over the Expenses list just chosen, with the address
+    // and the sidebar saying Expenses. Each move has a number; one
+    // overtaken by a later one draws nothing, and waiting on any of them
+    // waits until the page the address names is drawn.
+    _navSeq: 0,
+    _navRun: null,
+
     async navigate(hash) {
         // the way back to the entry a declined move left (App.stayPut):
         // the page is still that entry's, nothing to render
         if (App._stay) { App._stay = false; App.addressShown(); return; }
+        const seq = ++App._navSeq;
+        let run = App._navigateTo(hash, seq);
+        // a move started while this one's first steps ran (before its
+        // first wait) is the later one: its run stays the one awaited
+        if (!App._overtaken(seq)) App._navRun = run;
+        await run;
+        while (App._navRun !== run) {
+            run = App._navRun;
+            try { await run; } catch (e) { /* that move's own caller hears of it */ }
+        }
+    },
+
+    // a move overtaken by a later one (App.navigate)
+    _overtaken(seq) { return seq !== App._navSeq; },
+
+    async _navigateTo(hash, seq) {
         // an invited sign-in with its one-time password sets its own
         // before any page (#345); the server refuses everything else
         if (App.mustChangePassword) {
@@ -844,8 +874,17 @@ const App = {
         };
         if (adminOnly()) return showAdminOnly();
 
+        // a setting changed elsewhere reaches the page about to draw (#828);
+        // a 304 while nothing changed, and never a refusal. A shell with no
+        // API layer (a page probe) has nothing to ask and does not wait.
+        if (typeof API !== 'undefined' && API && typeof API.revalidate === 'function') {
+            await App.refreshSettings('page');
+        }
+        if (App._overtaken(seq)) return;
+
         try {
             const html = await route.render(param, query);
+            if (App._overtaken(seq)) return;
             if (adminOnly()) return showAdminOnly();
             $('#page-content').innerHTML = html;
             // Another page opens at its top. A register opens at its foot
@@ -868,6 +907,7 @@ const App = {
             // goes back on the row, as a report's rows have it (W-7)
             if (history.state && history.state.focus) ReportsPage._refocusRow($('#page-content'));
         } catch (err) {
+            if (App._overtaken(seq)) return;
             if (adminOnly()) return showAdminOnly();
             // a sign-in that must set its password first: the form, not
             // the refusal its page met (NEW-149)
@@ -1031,8 +1071,12 @@ const App = {
         if ((App.isAdmin() && !App.inCopy) || !page) return;
         if (App.isLocked()) {
             // the toolbar's shortcuts to new documents, and batch entry
+            // (the shipped ones index.html has; the Fast Rack, once drawn,
+            // leaves out what the role may not use: fast_rack.js allowed)
             document.querySelectorAll('#topbar .tb-btn[data-action], #topbar .tb-btn[data-nav="#/quick-entry"], #topbar .tb-btn[data-nav="#/bill-entry"]')
                 .forEach(b => b.classList.add('hidden'));
+            const rack = document.getElementById('fast-rack');
+            if (rack && rack.dataset.rendered && typeof FastRack !== 'undefined') FastRack.render();
             // the sidebar's pages that only enter things (Batch Payments...)
             App.hideWriteControls(document.getElementById('sidebar'));
         }
@@ -1117,15 +1161,16 @@ const App = {
         'InvoicesPage.void', 'InvoicesPage.markSent', 'InvoicesPage.duplicate', 'InvoicesPage.uploadAttachment',
         'InvoicesPage.deleteAttachment', 'InvoicesPage.showApplyCredit', 'InvoicesPage.showWriteOff',
         'InvoicesPage.emailInvoice', 'InvoicesPage.copyPaymentLink', 'InvoicesPage.checkPaymentStatus',
-        'EstimatesPage.convert', 'EstimatesPage.accept', 'EstimatesPage.markLost', 'EstimatesPage.emailEstimate',
+        'EstimatesPage.convert', 'EstimatesPage.accept', 'EstimatesPage.markLost', 'EstimatesPage.void', 'EstimatesPage.confirmVoid', 'EstimatesPage.emailEstimate',
         'FieldTickets.del', 'FieldTickets.voidTicket', 'FieldTickets.deleteAttachment', 'FieldTickets.upload',
         'SalesReceiptsPage.void', 'CreditMemosPage.void', 'CreditMemosPage.showApply',
         'CreditMemosPage.doApply', 'PaymentsPage.void', 'PaymentsPage.doVoid', 'PaymentsPage.showApplyCredit', 'DepositsPage.voidDeposit',
-        'DepositsPage.makeDeposit', 'DepositsPage.editDeposit', 'DepositsPage.saveEdit', 'JournalPage.editEntry',
+        'DepositsPage.makeDeposit', 'DepositsPage.editDeposit', 'DepositsPage.saveEdit', 'DepositsPage.addOtherLine', 'DepositsPage.removeOtherLine', 'JournalPage.editEntry',
         'BillsPage.void', 'BillsPage.voidBillPayment', 'BillsPage.uploadAttachment',
         'BillsPage.deleteAttachment', 'BillsPage.showPayForm', 'BillsPage.saveLienWaiver', 'VendorCreditsPage.void', 'VendorCreditsPage.showApply',
         'VendorCreditsPage.doApply', 'PurchaseOrdersPage.convertToBill', 'PurchaseOrdersPage.doConvert',
         'ExpensesPage.void', 'ExpensesPage.uploadAttachment', 'ExpensesPage.deleteAttachment', 'CCChargesPage.voidCharge',
+        'CCChargesPage.uploadAttachment', 'CCChargesPage.deleteAttachment',
         'JournalPage.void', 'JournalPage.uploadAttachment', 'JournalPage.deleteAttachment',
         'JobCostsPage.voidEntry', 'JobCostsPage.showAllocate', 'JobsPage.postTime', 'JobsPage.remove',
         'JobsPage.saveBudget', 'JobsPage.seedBudget', 'JobsPage.saveContract', 'JobsPage.saveSov', 'JobsPage.buildSov',
@@ -1134,7 +1179,7 @@ const App = {
         'JobsPage.coMakeSub', 'JobsPage.coSubmitSubOrder',
         'JobsPage.paNew', 'JobsPage.paEdit', 'JobsPage.paSave', 'JobsPage.paSubmit', 'JobsPage.paApprove',
         'JobsPage.paVoid', 'JobsPage.paDelete', 'JobsPage.paMakeWaiver', 'JobsPage.paAddDeposit', 'JobsPage.paSaveDeposit', 'JobsPage.paVoidDeposit',
-        'PurchaseOrdersPage.subPayApp', 'PurchaseOrdersPage.releaseRetainage',
+        'PurchaseOrdersPage.subPayApp', 'PurchaseOrdersPage.releaseRetainage', 'PurchaseOrdersPage.doReleaseRetainage',
         'InKindPage.voidEntry', 'ReleasesPage.voidEntry',
         'AllocationsPage.voidEntry', 'AllocationsPage.deleteRule', 'AllocationsPage.showRun', 'RecurringPage.generateNow',
         'RecurringPage.del', 'MemorizedPage.enter', 'MemorizedPage.doEnter', 'MemorizedPage.pause', 'MemorizedPage.resume',
@@ -1145,13 +1190,14 @@ const App = {
         'BenefitsPage.retireCode', 'BenefitsPage.seedStandard', 'BenefitsPage.setupAccounts', 'BenefitsPage.rebuildYTD',
         'BenefitsPage.createRemittanceBill', 'BenefitsPage.deleteRate', 'BenefitsPage.deleteGroup',
         'OnboardingPage.completeTask', 'FixedAssetsPage.showPostPurchaseForm', 'FixedAssetsPage.showDisposeForm',
-        'FixedAssetsPage.showDepreciationForm', 'FixedAssetsPage.showImportForm', 'ItemsPage.showAdjust',
+        'FixedAssetsPage.showDepreciationForm', 'FixedAssetsPage.showImportForm', 'ItemsPage.showAdjust', 'ItemsPage.showAdjustMany',
         'BankingPage.voidEntry', 'BankingPage.toggleRegCleared', 'BankingPage.editEntry', 'BankingPage.uploadAttachment', 'BankingPage.deleteAttachment', 'BankingPage.saveEntryAnyway', 'BankingPage.voidTransfer', 'BankingPage.showEntryForm', 'BankingPage.showTransferForm',
         'BankingPage.showAccountForm', 'BankingPage.showOFXImport', 'BankingPage.confirmOFXImport', 'BankingPage.startReconcile',
         'BankingPage.finishReconcile', 'BankingPage.abandonReconcile', 'BankingPage.matchLine', 'BankingPage.showMatch',
         'BankingPage.excludeLine', 'BankingPage.findMatches', 'BankingPage.addAll', 'BankingPage.postLegacy',
         'BankingPage.dismissLegacy', 'BankingPage.syncSimpleFIN', 'BankingPage.disconnectSimpleFIN',
-        'BankingPage.showSimpleFINHistory', 'BankRulesPage.deleteRule', 'BankRulesPage.applyAll', 'TaxPage.showPaySalesTax',
+        'BankingPage.showSimpleFINHistory', 'BankingPage.refreshSimpleFIN', 'BankingPage.showSimpleFINMove',
+        'BankingPage.showSimpleFINUpdateToken', 'BankRulesPage.deleteRule', 'BankRulesPage.applyAll', 'TaxPage.showPaySalesTax',
         'ReportsPage.sendCollectionLetters', 'ReportsPage.batchEmailStatements', 'ReportsPage.emailGivingStatements',
         'ReportsPage.applyLateFees', 'ReportsPage.deleteSaved', 'ReportsPage.voidDuplicate',
         'ReportsPage.dismissDuplicate', 'ReportsPage.restoreDuplicate', 'IIFPage.importFile',
@@ -1215,6 +1261,8 @@ const App = {
             form.querySelectorAll('button').forEach(b => {
                 if (/closeModal\(/.test(b.getAttribute('onclick') || '')) return;
                 if (b.hasAttribute('data-readonly-ok')) return;
+                // a tortoise only opens its note (#977): reading is never locked
+                if (b.hasAttribute('data-hint')) return;
                 b.disabled = true;
                 b.style.opacity = '0.5';
                 b.style.cursor = 'not-allowed';
@@ -1279,8 +1327,9 @@ const App = {
     },
 
     // Each artist by their credit line, the pieces and where each is used,
-    // the name linked when a link was given; an empty list shows the file's
-    // note and a link to the repo. Everything through escapeHtml: the file
+    // the name linked when a link was given; then the file's note, a request
+    // to donate, with the project's donation link (the Artists heading only
+    // when an artist is credited). Everything through escapeHtml: the file
     // ships with the app, but a credit is text, not markup.
     renderArtists(data) {
         const box = $('#splash-artists');
@@ -1301,16 +1350,19 @@ const App = {
                     .join(', ');
                 return `<li><strong>${name}</strong>${pieces ? `: ${pieces}` : ''}</li>`;
             }).join('');
-            note.innerHTML = '';
         } else {
             list.innerHTML = '';
-            const repo = String(data.repo || '');
-            note.innerHTML = escapeHtml(data.note || '')
-                + (repo ? ` ${linked(repo, repo.replace(/^https?:\/\//, ''))}` : '');
         }
+        // the request to donate, under the credits or on its own (NEW-268:
+        // it linked the art repository by its lower-case-b name)
+        const donate = String(data.donate || '');
+        note.innerHTML = escapeHtml(data.note || '')
+            + (/^https:\/\//.test(donate) ? ` ${linked(donate, data.donate_text || 'Donate')}` : '');
+        const title = box.querySelector('.splash-artists-title');
+        if (title) title.hidden = !artists.length;
         list.hidden = !artists.length;
-        note.hidden = !!artists.length;
-        box.hidden = false;
+        note.hidden = !note.innerHTML;
+        box.hidden = !artists.length && note.hidden;
     },
 
     // Theme toggle — Feature 12: Dark Mode
@@ -1422,9 +1474,9 @@ const App = {
         try { preview = await API.get('/accounts/unused-seeded'); } catch (err) { toast(err.message, 'error'); return; }
         const rows = preview.removable.map(a => `<li>${accountLabel(a, null, ' ')}</li>`).join('');
         const kept = preview.kept.map(a => `<li>${accountLabel(a, null, ' ')} <span style="color:var(--gray-500);">— ${escapeHtml(a.reason)}</span></li>`).join('');
+        const about = hint('Every new company starts with a seeded chart of accounts. When a real chart is imported the seeded accounts stay beside it. These seeded accounts have never been used and can go now; any with postings, sub-accounts, a register or a job in the settings stay.', 'Seeded accounts');
         openModal('Remove unused seeded accounts', `
-            <p style="font-size:12px; margin-bottom:8px;">Every new company starts with a seeded chart of accounts. When a real chart is imported the seeded accounts stay beside it. These seeded accounts have never been used and can go now; any with postings, sub-accounts, a register or a job in the settings stay.</p>
-            ${preview.removable.length ? `<p style="font-size:12px; margin-bottom:4px;"><strong>${preview.removable.length} to remove:</strong></p><ul style="font-size:12px; columns:2; margin:0 0 8px 16px;">${rows}</ul>` : '<p style="font-size:12px;">Nothing to remove: every seeded account is in use or already gone.</p>'}
+            ${preview.removable.length ? `<p style="font-size:12px; margin-bottom:4px;"><strong>${preview.removable.length} to remove:</strong> ${about}</p><ul style="font-size:12px; columns:2; margin:0 0 8px 16px;">${rows}</ul>` : `<p style="font-size:12px;">Nothing to remove: every seeded account is in use or already gone. ${about}</p>`}
             ${preview.kept.length ? `<details style="font-size:11px; margin-bottom:8px;"><summary>${preview.kept.length} seeded account(s) stay</summary><ul style="margin:4px 0 0 16px;">${kept}</ul></details>` : ''}
             <div class="form-actions">
                 <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -1630,7 +1682,7 @@ const App = {
         let html = `
             ${skipLinkHtml('#accounts-filter', 'Skip to the account filter')}
             <div class="page-header">
-                <h2 id="accounts-heading">Chart of Accounts</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2 id="accounts-heading">Chart of Accounts</h2>${hint("An account's name opens its register: the bank register for a bank or card account, this year's transactions for the rest.", 'Chart of Accounts')}</div>
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                     <input type="search" id="accounts-filter" aria-label="Filter accounts" placeholder="Filter by number or name" value="${escapeHtml(App._accountsFilter)}" style="width:200px;" oninput="App.filterAccounts(this.value)">
                     <span id="accounts-filter-note" role="status" style="font-size:11px; color:var(--gray-500);"></span>
@@ -1641,7 +1693,6 @@ const App = {
                     <button class="btn btn-primary" onclick="App.showAccountForm()">New Account</button>
                 </div>
             </div>
-            <p style="font-size:11px; color:var(--gray-500); margin:-4px 0 8px;">An account's name opens its register: the bank register for a bank or card account, this year's transactions for the rest.</p>
             <nav aria-labelledby="accounts-heading"><div class="table-container"><table>
                 <thead><tr>${numbers ? '<th scope="col" style="width:80px;">Number</th>' : ''}<th scope="col">Name</th><th scope="col" style="width:160px;">Type</th><th scope="col" class="amount" style="width:100px;">Balance</th><th scope="col" style="width:190px;">Actions</th></tr></thead>
                 <tbody>`;
@@ -1737,16 +1788,14 @@ const App = {
                             title="Optional. Digits, like 6150; a sub-account can use 6150.1 or 6150-01."></div>
                     <div class="form-group"><label>Name *</label>
                         <input name="name" required value="${escapeHtml(acct.name)}"></div>
-                    <div class="form-group"><label>Type *</label>
+                    <div class="form-group"><label>Type * ${hint("A bank or card account gets a register. A sub-account shares its parent's detail type, except under a bank, card, or a 1100 or 2000 parent, where it is set on its own.", 'Type', 'account-type-hint')}</label>
                         <select name="detail_type" data-was="${escapeHtml(acct.detail_type || '')}" aria-describedby="account-type-hint" onchange="App.accountTypeChanged()"${locked ? ' disabled' : ''}>
                             ${picker}
-                        </select>
-                        <span id="account-type-hint" class="hint">A bank or card account gets a register. A sub-account shares its parent's detail type, except under a bank, card, or a 1100 or 2000 parent, where it is set on its own.</span></div>
-                    <div class="form-group"><label for="account-parent">Sub-account of</label>
+                        </select></div>
+                    <div class="form-group"><label for="account-parent">Sub-account of ${hint(App._accountStandsAlone(acct) ? 'The books post to it, so it stays a top-level account.' : 'Accounts of the same type. A sub-account is listed under its parent.', 'Sub-account', 'account-parent-hint')}</label>
                         <select name="parent_id" id="account-parent" data-was="${acct.parent_id == null ? '' : Number(acct.parent_id)}" aria-describedby="account-parent-hint" onchange="App.accountParentChanged()">
                             ${App._accountParentOptions(acct.parent_id)}
                         </select>
-                        <span id="account-parent-hint" class="hint">${App._accountStandsAlone(acct) ? 'The books post to it, so it stays a top-level account.' : 'Accounts of the same type. A sub-account is listed under its parent.'}</span>
                         <span id="account-parent-status" class="hint" role="status"></span></div>
                     <div class="form-group full-width"><label>Description</label>
                         <textarea name="description">${escapeHtml(acct.description || '')}</textarea></div>
@@ -1906,7 +1955,7 @@ const App = {
     showChartImport() {
         openModal('Import Chart of Accounts', `
             <form onsubmit="App.previewChartImport(event)">
-                <p class="hint" style="margin-bottom:10px;">
+                <div class="form-group"><label for="chart-import-file">File ${hint(`
                     A CSV in the columns the export writes (Number, Name, Type, optional Parent and
                     Description), any spreadsheet with those headers, or hledger's account list
                     (<code>hledger accounts</code>, <code>accounts --types</code>, or
@@ -1914,10 +1963,8 @@ const App = {
                     name and renamed to the file's names; the control accounts the software posts to by
                     number are kept and renamed, never duplicated.
                     <a href="/static/downloads/chart-of-accounts-template.csv" download>Download a template</a>
-                    with the columns and a few example rows.
-                </p>
-                <div class="form-group"><label>File</label>
-                    <input type="file" name="file" accept=".csv,.txt,.journal" required></div>
+                    with the columns and a few example rows.`, 'File')}</label>
+                    <input type="file" id="chart-import-file" name="file" accept=".csv,.txt,.journal" required></div>
                 <div class="form-group">
                     <label style="display:flex; gap:8px; align-items:flex-start; font-weight:normal;">
                         <input type="checkbox" name="replace" style="margin-top:2px;">
@@ -2202,8 +2249,7 @@ const App = {
             </div>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:24px;">
                 <div class="settings-section">
-                    <h3>Export</h3>
-                    <p style="font-size:11px; color:var(--text-muted); margin-bottom:12px;">Download data as CSV files.</p>
+                    <div class="settings-h-row"><h3>Export</h3>${hint('Download data as CSV files.', 'Export')}</div>
                     <div style="display:flex; flex-direction:column; gap:8px;">
                         <a href="/api/csv/export/customers" class="btn btn-secondary" download>Export ${T('Customers')}</a>
                         <a href="/api/csv/export/vendors" class="btn btn-secondary" download>Export Vendors</a>
@@ -2218,17 +2264,16 @@ const App = {
                     </div>
                 </div>
                 <div class="settings-section" data-write>
-                    <h3>Import</h3>
-                    <p style="font-size:11px; color:var(--text-muted); margin-bottom:12px;">Upload CSV files to import data.</p>
+                    <div class="settings-h-row"><h3>Import</h3>${hint('Upload CSV files to import data.', 'Import')}</div>
                     <form id="csv-import-form" onsubmit="App.importCSV(event)">
-                        <div class="form-group"><label>Entity Type</label>
-                            <select name="entity_type" id="csv-entity" onchange="App.csvImportHelp(this.value)">
+                        <div class="form-group"><label for="csv-entity">Entity Type ${hint(App._csvImportHelpHtml('customers'), 'Entity Type', 'csv-import-help')}</label>
+                            <select name="entity_type" id="csv-entity" aria-describedby="csv-import-help" onchange="App.csvImportHelp(this.value)">
                                 <option value="customers">${T('Customers')}</option>
                                 <option value="vendors">Vendors</option>
                                 <option value="items">Items</option>
                                 <option value="accounts">Chart of Accounts</option>
+                                <option value="invoices">${T('Invoices')}</option>
                             </select></div>
-                        <p class="hint" id="csv-import-help" aria-live="polite" style="font-size:11px; margin-bottom:10px;">${App._csvImportHelpHtml('customers')}</p>
                         <div class="form-group"><label>CSV File</label>
                             <input type="file" name="file" accept=".csv" required></div>
                         <button type="submit" class="btn btn-primary">Import</button>
@@ -2263,26 +2308,58 @@ const App = {
             // a Name written Parent:Child with Parent blank is a sub-account (W-119)
             columns: 'Number, Name (a sub-account may be written Parent:Child, its type left blank to take the parent\'s), Type, Parent, Description, Active',
         },
+        // SlowBooks' own invoice layout (#882; app/services/csv_invoice_import.py):
+        // the headings exactly, one row per line, a note per column.
+        invoices: {
+            templateUrl: '/api/csv/import/invoices/template',
+            notes: () => [
+                ['invoice_number', `required. Rows that share a number are one ${T('invoice')}, their lines in row order. A number already in the books is refused, never given another.`],
+                ['date', 'required. 2026-11-02 or 11/02/2026.'],
+                ['due_date', `optional. Blank, it comes from the ${T('customer')}'s terms.`],
+                ['customer', `required: the name as it is on the ${T('Customers')} list ("Parent: Sub" for a sub-${T('customer')}). It must already exist; nothing posts until every one is found.`],
+                ['item', 'optional: the item\'s code or name. Blank, the line posts to the default income account, as a description-only line on the form does.'],
+                ['description', 'the line\'s text. Blank, the item\'s description.'],
+                ['quantity', 'required, 0 or more. Blank is 1.'],
+                ['rate', 'required: the price of one. Blank, the item\'s rate.'],
+                ['taxable', `optional: yes or no. Blank, the item's or the ${T('customer')}'s rule.`],
+                ['memo', `optional: the ${T('invoice')}'s memo.`],
+                ['class', `optional: a name on the ${T('Classes')} list.`],
+                ['job', `optional: one of the ${T('customer')}'s ${T('jobs')}, by name.`],
+            ],
+        },
     },
 
     _csvImportHelpHtml(entity) {
         const spec = App._CSV_IMPORT_COLUMNS[entity];
         if (!spec) return '';
+        if (spec.notes) {
+            const items = spec.notes().map(([column, note]) => `<li><code>${escapeHtml(column)}</code>: ${escapeHtml(note)}</li>`).join('');
+            return `Columns, with these headings, in any order: <ul style="margin:4px 0 4px 18px;">${items}</ul>`
+                + `A dry run comes first and shows what would post; nothing posts while any row is refused. `
+                + `<a href="${spec.templateUrl}" download>Download the template</a>.`;
+        }
         const required = entity === 'accounts' ? '' : ' Only Name is required; headings match in any case, and other columns are ignored.';
         const columns = typeof spec.columns === 'function' ? spec.columns() : spec.columns;
         return `Columns read: ${escapeHtml(columns)}.${required} `
             + `<a href="/static/downloads/${spec.template}" download>Download a template</a>.`;
     },
 
+    // The columns follow the type, inside the Entity Type note (#977): its
+    // body's markup swapped (a list and a template link, so not
+    // Hints.setText's plain words), the field's name kept at its head
     csvImportHelp(entity) {
-        const help = $('#csv-import-help');
-        if (help) help.innerHTML = App._csvImportHelpHtml(entity);
+        const body = $('#csv-import-help');  // the note's text: hint()'s id names it
+        if (!body) return;
+        const head = body.querySelector('.hint-pop-title');
+        body.innerHTML = App._csvImportHelpHtml(entity);
+        if (head) body.insertBefore(head, body.firstChild);
     },
 
     async importCSV(e) {
         e.preventDefault();
         const form = e.target;
         const entity = form.entity_type.value;
+        if (entity === 'invoices') return App._importInvoices(form.file.files[0], true);
         const formData = new FormData();
         formData.append('file', form.file.files[0]);
         try {
@@ -2302,15 +2379,83 @@ const App = {
         }
     },
 
+    // The invoice import (#882): a dry run first, its report, and a button
+    // that posts the same file once nothing in it is refused.
+    async _importInvoices(file, dryRun) {
+        const out = $('#csv-import-results');
+        const formData = new FormData();
+        formData.append('file', file);
+        try {
+            const resp = await fetch(`/api/csv/import/invoices?dry_run=${dryRun ? 1 : 0}`, { method: 'POST', body: formData });
+            if (!resp.ok) throw new Error(await API.responseError(resp, 'Import failed'));
+            const data = await resp.json();
+            App._csvInvoiceFile = dryRun ? file : null;
+            out.innerHTML = App._invoiceImportReportHtml(data);
+        } catch (err) {
+            out.innerHTML = `<div style="color:var(--danger); font-size:11px;">${escapeHtml(err.message)}</div>`;
+        }
+    },
+
+    postInvoiceImport() {
+        if (App._csvInvoiceFile) return App._importInvoices(App._csvInvoiceFile, false);
+    },
+
+    _invoiceImportReportHtml(d) {
+        const errors = d.errors || [];
+        const docs = d.documents || [];
+        const word = n => (n === 1 ? T('invoice') : T('invoices'));
+        let head;
+        if (d.posted) {
+            head = `<div style="color:var(--text-success);">Posted ${docs.length} ${word(docs.length)}, ${formatCurrency(d.total)}.</div>`;
+        } else if (d.dry_run) {
+            head = `<div><strong>Dry run</strong>: nothing was posted.</div>`;
+        } else {
+            head = `<div style="color:var(--danger);">Nothing was posted: fix the rows below and import the file again.</div>`;
+        }
+        const unknown = d.customers_unknown || [];
+        const summary = `<div style="margin-top:4px;">${d.invoices} ${word(d.invoices)}, ${d.lines} ${d.lines === 1 ? 'line' : 'lines'}; `
+            + `${d.customers_matched} ${d.customers_matched === 1 ? T('customer') : T('customers')} matched`
+            + `${unknown.length ? `, ${unknown.length} not found (${unknown.map(n => escapeHtml(n)).join(', ')})` : ''}; `
+            + `${d.items_matched} ${d.items_matched === 1 ? 'item' : 'items'} matched. `
+            + `Subtotal ${formatCurrency(d.subtotal)}, tax ${formatCurrency(d.tax)}, total ${formatCurrency(d.total)}.</div>`;
+        const rows = docs.map(x => `<tr><td>${escapeHtml(String(x.row))}</td><td>${escapeHtml(x.invoice_number)}</td><td>${escapeHtml(x.customer)}</td>`
+            + `<td>${escapeHtml(formatDate(x.date))}</td><td>${escapeHtml(x.due_date ? formatDate(x.due_date) : '')}</td><td class="amount">${escapeHtml(String(x.lines))}</td>`
+            + `<td class="amount">${formatCurrency(x.total)}</td></tr>`).join('');
+        const table = rows ? `<div class="table-container" style="max-height:320px; overflow:auto; margin-top:6px;"><table>
+            <thead><tr><th scope="col">Row</th><th scope="col">Number</th><th scope="col">${T('Customer')}</th><th scope="col">Date</th><th scope="col">Due</th><th scope="col" class="amount">Lines</th><th scope="col" class="amount">Total</th></tr></thead>
+            <tbody>${rows}</tbody></table></div>` : '';
+        const refused = errors.length
+            ? `<div style="color:var(--danger); margin-top:6px;">Refused (${errors.length}):<br>${errors.map(e => escapeHtml(e)).join('<br>')}</div>`
+            : '';
+        const post = d.dry_run && !errors.length && docs.length
+            ? `<button type="button" class="btn btn-primary" style="margin-top:8px;" onclick="App.postInvoiceImport()">Post ${docs.length} ${word(docs.length)}</button>`
+            : '';
+        return `<div style="font-size:11px;">${head}${summary}${table}${refused}${post}</div>`;
+    },
+
     // Quick Entry mode — batch invoice entry for paper invoice backlog
     async renderQuickEntry() {
-        const [customers, items] = await Promise.all([
+        const [customers, items, settings] = await Promise.all([
             API.get('/customers?active_only=true&tree=1'),
             API.get('/items?active_only=true'),
+            API.get('/settings'),
             PaymentTerms.load(),
+            // the company's classes, for the line Class cell (#1051)
+            App.qeLineClasses() ? Nonprofit.loadFunds() : null,
         ]);
         App._qeCustomers = customers;
+        App._qeClassId = null;
         App._qeItems = items;
+        App._qeLineCount = 1;
+        // Sales tax as on the New Invoice form (#802): the company's rate to
+        // start with, which the operator can change for the batch; each line
+        // taxed by its Tax box (the item's flag, else the company's "new
+        // lines are taxable"); nothing for a non-taxable customer.
+        const taxPct = +(parseFloat(settings.default_tax_rate || '0') || 0).toFixed(4);
+        App._qeTaxPct = taxPct;
+        // files attached before the save (#881): this page's form holds
+        // them, and leaving the page discards what is left (the route's mount)
+        PendingFiles.reset();
         const custOpts = customers.map(c => `<option value="${c.id}">${escapeHtml(customerLabel(c))}</option>`).join('');
         // "+ New Customer", as on the New Invoice form (#484): the customer
         // is added in place and picked, and nothing else typed is lost. A
@@ -2322,10 +2467,8 @@ const App = {
                 <h2>Quick Entry Mode</h2>
                 <div style="font-size:10px; color:var(--text-muted);">
                     Batch invoice entry — for entering paper invoices quickly
+                    ${hint('Enter invoice details and press <strong>Save &amp; Next</strong> (or Ctrl+Enter) to save and immediately start a new invoice.', 'Quick Entry Mode')}
                 </div>
-            </div>
-            <div class="quick-entry-info" style="background:var(--primary-light); padding:8px 12px; margin-bottom:12px; border:1px solid var(--qb-gold); font-size:11px;">
-                Enter invoice details and press <strong>Save & Next</strong> (or Ctrl+Enter) to save and immediately start a new invoice.
             </div>
             <form id="qe-form" onsubmit="App.saveQuickEntry(event)">
                 <div class="form-grid">
@@ -2350,23 +2493,21 @@ const App = {
                         </select></div>
                     <div class="form-group"><label>PO #</label>
                         <input name="po_number" id="qe-po"></div>
+                    <div class="form-group"><label for="qe-tax-rate">Tax Rate (%)</label>
+                        <input name="tax_rate" id="qe-tax-rate" type="number" step="0.0001" min="0" value="${taxPct}" oninput="App.qeRecalc()"></div>
                 </div>
                 <h3 style="margin:12px 0 8px; font-size:14px;">Line Items</h3>
                 <table class="line-items-table">
-                    <thead><tr><th scope="col">Item</th><th scope="col">Description</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th></tr></thead>
-                    <tbody id="qe-lines">
-                        <tr data-qeline="0">
-                            <td><select class="line-item" onchange="App.qeItemSelected(0)">${ItemQuickAdd.options(items)}</select></td>
-                            <td><input class="line-desc" value=""></td>
-                            <td><input class="line-qty" type="number" step="0.01" value="1" oninput="App.qeRecalc()"></td>
-                            <td><input class="line-rate money" type="number" step="0.01" value="0" oninput="App.qeRecalc()"></td>
-                            <td class="col-amount line-amount">$0.00</td>
-                        </tr>
-                    </tbody>
+                    <thead><tr><th scope="col">Item</th><th scope="col">Description</th>${App.qeLineClasses() ? Nonprofit.classHeadHtml() : ''}<th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Sales Tax</th></tr></thead>
+                    <tbody id="qe-lines">${App._qeLineHtml(0)}</tbody>
                 </table>
                 <button type="button" class="btn btn-sm btn-secondary" style="margin-top:8px;" onclick="App.qeAddLine()">+ Add Line</button>
+                ${PendingFiles.stripHtml()}
                 <div style="margin-top:12px; display:flex; justify-content:space-between; align-items:center;">
-                    <div id="qe-total" style="font-size:16px; font-weight:700; color:var(--qb-navy);">Total: $0.00</div>
+                    <div>
+                        <div id="qe-tax-summary" style="font-size:11px; color:var(--text-muted);">Subtotal: <span id="qe-subtotal">$0.00</span> · Tax: <span id="qe-tax">$0.00</span></div>
+                        <div id="qe-total" style="font-size:16px; font-weight:700; color:var(--qb-navy);">Total: $0.00</div>
+                    </div>
                     <div class="form-actions" style="margin:0;">
                         <button type="submit" class="btn btn-primary" data-write>Save & Next (Ctrl+Enter)</button>
                     </div>
@@ -2383,6 +2524,8 @@ const App = {
         const open = value === '__new__';
         box.style.display = open ? 'block' : 'none';
         if (open) { const n = $('#qe-new-cust-name'); if (n && !n.value) n.focus(); }
+        // a non-taxable customer's lines carry no tax (TaxExempt)
+        App.qeRecalc();
     },
 
     // What the keyboard is on for the customer: the type-ahead box when the
@@ -2438,6 +2581,7 @@ const App = {
         }
         ['name', 'email', 'phone'].forEach(k => { $(`#qe-new-cust-${k}`).value = ''; });
         box.style.display = 'none';
+        App.qeRecalc();
         toast(`${T('Customer')} "${cust.name}" added`);
         App._qeFocusCustomer();
         return cust;
@@ -2448,97 +2592,163 @@ const App = {
         if (box) box.style.display = 'none';
         const sel = $('#qe-customer');
         if (sel) { sel.value = ''; if (sel._cbx) sel._cbx.sync(); }
+        App.qeRecalc();
         App._qeFocusCustomer();
     },
 
     _qeLineCount: 1,
-    qeAddLine() {
-        const idx = App._qeLineCount++;
-        $('#qe-lines').insertAdjacentHTML('beforeend', `
+    // A Class on each line (#1051), drawn where the company has a class of
+    // its own (Nonprofit.lineClassShown, the invoice form's rule). Quick
+    // Entry has no header class, so the empty choice is "No class". A new
+    // line, and the next invoice's first line, start with the class of the
+    // line above: the last one chosen.
+    _qeClassId: null,
+    qeLineClasses() { return typeof Nonprofit !== 'undefined' && !!Nonprofit.classCellHtml; },
+    qeLastClass() {
+        const rows = $$('#qe-lines tr');
+        const last = rows[rows.length - 1];
+        return last && App.qeLineClasses() ? Nonprofit.fundFromRow(last, 'line-class') : null;
+    },
+
+    // One Quick Entry line. Its Tax box starts as a new invoice line's does
+    // (TaxDefault) and follows the item picked; the last cell shows the tax
+    // the line will be charged (#802).
+    _qeLineHtml(idx) {
+        const taxed = TaxDefault.checked(null);
+        const pct = $('#qe-tax-rate')?.value ?? App._qeTaxPct;
+        const taxText = taxed ? `${formatCurrency(0)} at ${SalesLines.taxPercent((parseFloat(pct) || 0) / 100)}%` : 'None';
+        return `
             <tr data-qeline="${idx}">
                 <td><select class="line-item" onchange="App.qeItemSelected(${idx})">${ItemQuickAdd.options(App._qeItems)}</select></td>
                 <td><input class="line-desc" value=""></td>
+                ${App.qeLineClasses() ? Nonprofit.classCellNoHeaderHtml('line-class', App._qeClassId) : ''}
                 <td><input class="line-qty" type="number" step="0.01" value="1" oninput="App.qeRecalc()"></td>
                 <td><input class="line-rate money" type="number" step="0.01" value="0" oninput="App.qeRecalc()"></td>
                 <td class="col-amount line-amount">$0.00</td>
-            </tr>`);
+                <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" aria-label="Sales tax applies to this line" ${taxed} onchange="App.qeRecalc()"></td>
+                <td class="col-amount line-tax">${taxText}</td>
+            </tr>`;
+    },
+
+    qeAddLine() {
+        App._qeClassId = App.qeLastClass();
+        const idx = App._qeLineCount++;
+        $('#qe-lines').insertAdjacentHTML('beforeend', App._qeLineHtml(idx));
+        App.qeRecalc();
     },
 
     qeItemSelected(idx) {
         const row = $(`[data-qeline="${idx}"]`);
         if (ItemQuickAdd.selected(row.querySelector('.line-item'), App._qeItems, () => App.qeItemSelected(idx))) return;
-        const itemId = row.querySelector('.line-item').value;
-        const item = App._qeItems.find(i => i.id == itemId);
-        if (item) {
-            row.querySelector('.line-desc').value = item.description || item.name;
-            row.querySelector('.line-rate').value = item.rate;
-            App.qeRecalc();
-        }
+        // description, price and the item's tax flag, as on the invoice form
+        if (SalesLines.fillFromItem(row, App._qeItems)) App.qeRecalc();
     },
 
+    // The tax a line will be charged, as its Sales Tax cell reads it:
+    // "$0.83 at 8.25%", or "None" for a line its Tax box leaves out (and
+    // every line of a non-taxable customer, whose boxes TaxExempt holds off).
+    qeLineTax(row, taxPct) {
+        const box = row.querySelector('.line-taxable');
+        if (box && !box.checked) return { tax: 0, text: 'None' };
+        const qty = parseFloat(row.querySelector('.line-qty')?.value) || 0;
+        const rate = parseFloat(row.querySelector('.line-rate')?.value) || 0;
+        const tax = SalesLines.tax(SalesLines.cents(qty * rate), taxPct);
+        const pct = SalesLines.taxPercent((parseFloat(taxPct) || 0) / 100);
+        return { tax, text: `${formatCurrency(tax)} at ${pct}%` };
+    },
+
+    // Every line's amount and tax, and the Subtotal / Tax / Total under the
+    // lines: the figures the server will post (SalesLines.totals, tax on the
+    // rounded taxable lines). Returns {subtotal, tax, total}.
     qeRecalc() {
-        let total = 0;
+        const tbody = $('#qe-lines');
+        TaxExempt.enforce(App._qeCustomers, $('#qe-customer')?.value, tbody);
+        const taxPct = $('#qe-tax-rate')?.value;
+        const t = SalesLines.totals(tbody, taxPct);
         $$('#qe-lines tr').forEach(row => {
-            const qty = parseFloat(row.querySelector('.line-qty')?.value) || 0;
-            const rate = parseFloat(row.querySelector('.line-rate')?.value) || 0;
-            const amt = qty * rate;
-            total += amt;
-            const cell = row.querySelector('.line-amount');
-            if (cell) cell.textContent = formatCurrency(amt);
+            const cell = row.querySelector('.line-tax');
+            if (cell) cell.textContent = App.qeLineTax(row, taxPct).text;
         });
-        const el = $('#qe-total');
-        if (el) el.textContent = `Total: ${formatCurrency(total)}`;
+        const put = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+        put('#qe-subtotal', formatCurrency(t.subtotal));
+        put('#qe-tax', formatCurrency(t.tax));
+        put('#qe-total', `Total: ${formatCurrency(t.total)}`);
+        return t;
     },
 
-    async saveQuickEntry(e) {
-        e.preventDefault();
-        const form = e.target;
+    // The invoice Quick Entry posts, as the New Invoice form sends one: the
+    // rate typed (a percent) as a fraction, and each line's Tax box. Null
+    // when no line has a price or a description.
+    qeInvoiceData(form) {
         const lines = [];
         $$('#qe-lines tr').forEach((row, i) => {
             const item_id = ItemQuickAdd.itemId(row.querySelector('.line-item'));
             const qty = parseFloat(row.querySelector('.line-qty')?.value) || 1;
             const rate = parseFloat(row.querySelector('.line-rate')?.value) || 0;
             if (rate > 0 || row.querySelector('.line-desc')?.value) {
+                const box = row.querySelector('.line-taxable');
                 lines.push({
                     item_id,
                     description: row.querySelector('.line-desc')?.value || '',
                     quantity: qty, rate: rate, line_order: i,
+                    is_taxable: box ? box.checked : null,
+                    class_id: App.qeLineClasses() ? Nonprofit.fundFromRow(row, 'line-class') : null,
                 });
             }
         });
-        if (lines.length === 0) { toast('Add at least one line item', 'error'); return; }
-        // "+ New Customer" still open with a name typed: Save & Next adds the
-        // customer first, then the invoice
-        if (form.customer_id.value === '__new__') {
-            if (!(await App.qeSaveNewCustomer())) return;
-        }
-        const data = {
+        if (lines.length === 0) return null;
+        return {
             customer_id: parseInt(form.customer_id.value),
             date: form.date.value,
             terms: form.terms.value,
             po_number: form.po_number.value || null,
-            tax_rate: 0,
+            tax_rate: (parseFloat(form.tax_rate?.value) || 0) / 100,
             notes: null,
             lines,
         };
+    },
+
+    async saveQuickEntry(e) {
+        e.preventDefault();
+        const form = e.target;
+        if (!App.qeInvoiceData(form)) { toast('Add at least one line item', 'error'); return; }
+        // "+ New Customer" still open with a name typed: Save & Next adds the
+        // customer first, then the invoice
+        // lines that add up to $0.00: asked first, as the invoice form asks
+        // (ZeroTotal), and before anything is sent, a new customer included;
+        // Yes saves it, No leaves the entry as typed and adds nothing
+        let zero = ZeroTotal.ask(T('Invoice'), App.qeRecalc().total);
+        if (!zero) return;
+        if (form.customer_id.value === '__new__') {
+            if (!(await App.qeSaveNewCustomer())) return;
+        }
+        // read after the customer is settled: a non-taxable one's lines go
+        // with their Tax boxes off
+        const total = App.qeRecalc().total;
+        const entry = App.qeInvoiceData(form);
+        if (ZeroTotal.isZero(total) && !zero.allow_zero_total) {
+            zero = ZeroTotal.ask(T('Invoice'), total);
+            if (!zero) return;
+        }
         try {
-            const inv = await API.post('/invoices', data);
+            const inv = await SalesLines.sendAllowingZero(flags => {
+                const data = { ...entry, ...flags };
+                return API.post('/invoices', { ...data, pending_attachments: PendingFiles.ids() });
+            }, zero);
+            if (!inv) return;
+            // the files are the invoice's now; the next one starts with none
+            PendingFiles.saved();
+            PendingFiles.render();
             const log = $('#qe-log');
             log.insertAdjacentHTML('afterbegin',
                 `<div style="padding:4px 0; font-size:11px; border-bottom:1px solid var(--gray-200);">
-                    <strong>#${escapeHtml(inv.invoice_number)}</strong> created — ${escapeHtml(inv.customer_name || '')} — ${formatCurrency(inv.total)}
+                    <strong>#${escapeHtml(inv.invoice_number)}</strong> created — ${escapeHtml(inv.customer_name || '')} — ${formatCurrency(inv.total)}${Number(inv.tax_amount) ? ` (${formatCurrency(inv.tax_amount)} tax)` : ''}
                 </div>`);
             toast(`${T('Invoice')} #${inv.invoice_number} created`);
-            // Reset form for next entry
+            // Reset form for next entry; the tax rate stays as typed
             form.po_number.value = '';
-            $('#qe-lines').innerHTML = `
-                <tr data-qeline="0">
-                    <td><select class="line-item" onchange="App.qeItemSelected(0)">${ItemQuickAdd.options(App._qeItems)}</select></td>
-                    <td><input class="line-desc" value=""></td>
-                    <td><input class="line-qty" type="number" step="0.01" value="1" oninput="App.qeRecalc()"></td>
-                    <td><input class="line-rate money" type="number" step="0.01" value="0" oninput="App.qeRecalc()"></td>
-                    <td class="col-amount line-amount">$0.00</td>
-                </tr>`;
+            App._qeClassId = App.qeLastClass();
+            $('#qe-lines').innerHTML = App._qeLineHtml(0);
             App._qeLineCount = 1;
             App.qeRecalc();
             form.customer_id.focus();
@@ -2546,16 +2756,78 @@ const App = {
     },
 
     settings: {},   // one cached copy of /api/settings for the shell (company name, company type)
+    settingsTag: null,   // its ETag: what refreshSettings sends back as If-None-Match (#828)
+    _settingsCheck: null,   // the one refreshSettings request in flight
 
     // Load company settings: the status-bar name, and the vocabulary
     // (Terms) that every page renders with. Never rejects — pre-login this
-    // 401s and auth.js reloads the page after login, same as before.
+    // 401s and auth.js reloads the page after login, same as before. The
+    // first read keeps the answer's ETag; a refused one (before sign-in)
+    // falls back to API.get, which asks for the sign-in as it always did.
     async loadCompanySettings() {
         try {
-            const s = await API.get('/settings');
+            let s = null;
+            const r = typeof API.revalidate === 'function'
+                ? await API.revalidate('/settings', null).catch(() => null) : null;
+            if (r && r.status === 200 && r.body) {
+                s = r.body;
+                App.settingsTag = r.etag || null;
+            } else {
+                s = await API.get('/settings');
+            }
             Terms.init(s);
             App.showCompany(s);
         } catch (e) { Terms.init(null); /* business words until signed in */ }
+    },
+
+    // The shell's copy of the settings follows a change made elsewhere — an
+    // agent, a script, an API token, another window (#828). It used to be
+    // read once per session, so Deposit To's order followed an API write
+    // only after a Save in this window (2.31.10 gate, mac settings cache).
+    // Asked when the window regains focus and when a page opens; the
+    // server answers 304 with no body while the ETag still matches, and
+    // nothing happens then. A different answer replaces the copy (the
+    // status bar, the hidden menu with it) and, when a value really
+    // differs, tells the open page with `slowbooks:settings-changed`
+    // ({settings, previous, reason}); the Settings page asks before it
+    // draws over unsaved edits. No timer: nothing is asked while the
+    // window sits unused. One request at a time; a second ask shares it.
+    // The vocabulary (Terms) stays as the window started: a change of the
+    // company type reloads the window that made it, as it always has.
+    // Resolves true when the copy changed; never rejects.
+    refreshSettings(reason) {
+        if (App._settingsCheck) return App._settingsCheck;
+        const check = (async () => {
+            try {
+                if (typeof API === 'undefined' || typeof API.revalidate !== 'function') return false;
+                const r = await API.revalidate('/settings', App.settingsTag);
+                if (!r || r.status !== 200 || !r.body) return false;
+                App.settingsTag = r.etag || null;
+                const previous = App.settings || {};
+                if (App._sameSettings(previous, r.body)) return false;
+                App.showCompany(r.body);
+                try {
+                    window.dispatchEvent(new CustomEvent('slowbooks:settings-changed', {
+                        detail: { settings: r.body, previous, reason: reason || '' },
+                    }));
+                } catch (e) { /* old browser: the copy is fresh all the same */ }
+                return true;
+            } catch (e) {
+                return false;
+            } finally {
+                App._settingsCheck = null;
+            }
+        })();
+        App._settingsCheck = check;
+        return check;
+    },
+
+    // Every value the server sent equals the copy's. Keys only the copy
+    // has are left out: a save's answer carries a few extra (the equity
+    // accounts it moved, clearing warnings) that a plain read does not.
+    _sameSettings(held, fresh) {
+        if (!held || !fresh) return false;
+        return Object.keys(fresh).every(k => JSON.stringify(held[k]) === JSON.stringify(fresh[k]));
     },
 
     // The shell's copy of the settings, and the company's name where the
@@ -2656,17 +2928,82 @@ const App = {
         location.reload();
     },
 
+    // The desktop window's own title bar (W-206): WebView2 and macOS's
+    // WebKit never take document.title, so the launcher is handed the
+    // company's name (it builds "<company> — SlowBooks Pro 2026" the same
+    // way). In a browser there is no bridge, and the tab shows
+    // document.title already.
+    setWindowTitle(name) {
+        const send = () => {
+            const api = window.pywebview && window.pywebview.api;
+            if (api && typeof api.set_window_title === 'function') {
+                try { Promise.resolve(api.set_window_title(name)).catch(() => {}); } catch (e) { /* best effort */ }
+                return true;
+            }
+            return false;
+        };
+        try {
+            if (!send() && typeof window.addEventListener === 'function') {
+                window.addEventListener('pywebviewready', send, { once: true });
+            }
+        } catch (e) { /* the title is a convenience */ }
+    },
+
     showCompany(s) {
         App.settings = s || {};
         App.applyHiddenMenu(App.settings);
+        App.showCompanyLogo(App.settings);
         const name = App.settings.company_name;
         if (!name || name === 'My Company') return;
         const companyEl = $('#status-company');
         if (companyEl) companyEl.textContent = `Company: ${name}`;
         // the window / tab title and the topbar brand say whose books these are
-        document.title = `${name} — Slowbooks Pro 2026`;
+        document.title = `${name} — SlowBooks Pro 2026`;
+        App.setWindowTitle(name);
         const brand = $('#topbar-company');
         if (brand) brand.textContent = name;
+    },
+
+    // The company's own logo in the top bar (2.32.0), where the product's
+    // mark sat before #978 moved it to the sidebar: only when the company
+    // turned "Show the company logo in SlowBooks Pro" on and has a logo.
+    // An <img> of the logo's own address (an SVG shown this way runs
+    // nothing), never its markup; named by the company; put away if it
+    // fails to load. Off, the bar is exactly as index.html draws it: the
+    // image is added here and taken out again, never left hidden in it.
+    // topbar_fit.js folds it away, as it did the mark, when the bar is
+    // short of room. Settings re-read on focus (refreshSettings) and a
+    // save both come here, so turning it on or off shows at once.
+    companyLogoSrc(s) {
+        s = s || {};
+        if (s.company_logo_in_app !== 'true') return '';
+        const path = String(s.company_logo_path || '');
+        return /^\/api\/uploads\/logo\/\d{1,12}$/.test(path) ? path : '';
+    },
+
+    showCompanyLogo(s) {
+        const src = App.companyLogoSrc(s);
+        let img = document.getElementById('topbar-logo');
+        if (!src) {
+            if (img) img.remove();
+            return;
+        }
+        const back = document.getElementById('back-btn');
+        if (!img) {
+            if (!back || !back.parentNode) return;
+            img = document.createElement('img');
+            img.id = 'topbar-logo';
+            img.className = 'topbar-logo';
+            img.decoding = 'async';
+            img.addEventListener('error', () => { img.hidden = true; });
+            back.parentNode.insertBefore(img, back);
+        }
+        const name = String((s && s.company_name) || '').trim();
+        img.alt = name || 'Company logo';
+        if (img.getAttribute('src') !== src) {
+            img.hidden = false;
+            img.setAttribute('src', src);
+        }
     },
 
     // Rewrites the static shell into the company's words. index.html is
@@ -2690,20 +3027,27 @@ const App = {
             const t = [...a.childNodes].find(n => n.nodeType === 3 && n.textContent.trim());
             if (t) t.textContent = ' ' + T(t.textContent.trim());
         });
-        $$('#topbar .tb-btn[data-action]').forEach(b => { b.textContent = T(b.textContent.trim()); });
-        // The bar's buttons that have a shortcut name it, as the pages' own
-        // buttons do: the hover reads "Quick Entry (Alt+Q)", a screen reader
-        // hears the ARIA token (2.31.1 gate W-87: Alt+Q was labelled nowhere).
-        for (const [sel, letter] of [
-            ['[data-nav="#/"]', 'H'],
-            ['[data-action="InvoicesPage.showForm"]', 'N'],
-            ['[data-action="PaymentsPage.showForm"]', 'P'],
-            ['[data-nav="#/quick-entry"]', 'Q'],
-        ]) {
-            const b = document.querySelector('#topbar .tb-btn' + sel);
-            if (!b) continue;
-            b.title = `${b.textContent.trim()} (${App.isMac() ? '⌥' : 'Alt+'}${letter})`;
-            b.setAttribute('aria-keyshortcuts', 'Alt+' + letter);
+        // The Fast Rack (#912), drawn from the sign-in's own list in the
+        // company's words; its buttons that have a shortcut name it, as the
+        // pages' own buttons do: the hover reads "Quick Entry (Alt+Q)", a
+        // screen reader hears the ARIA token (2.31.1 gate W-87: Alt+Q was
+        // labelled nowhere). Without fast_rack.js (the probes), the shipped
+        // buttons index.html has are labelled in place.
+        if (typeof FastRack !== 'undefined') {
+            FastRack.render();
+        } else {
+            $$('#topbar .tb-btn[data-action]').forEach(b => { b.textContent = T(b.textContent.trim()); });
+            for (const [sel, letter] of [
+                ['[data-nav="#/"]', 'H'],
+                ['[data-action="InvoicesPage.showForm"]', 'N'],
+                ['[data-action="PaymentsPage.showForm"]', 'P'],
+                ['[data-nav="#/quick-entry"]', 'Q'],
+            ]) {
+                const b = document.querySelector('#topbar .tb-btn' + sel);
+                if (!b) continue;
+                b.title = `${b.textContent.trim()} (${App.isMac() ? '⌥' : 'Alt+'}${letter})`;
+                b.setAttribute('aria-keyshortcuts', 'Alt+' + letter);
+            }
         }
         const search = $('#global-search');
         if (search) search.placeholder = Terms.text(search.placeholder);
@@ -2845,6 +3189,8 @@ const App = {
         App.setupSidebarSections();
         App.setupSidebarToggle();
         window.addEventListener('hashchange', () => App.navigate(location.hash));
+        // back to this window: a setting changed meanwhile shows (#828)
+        window.addEventListener('focus', () => { App.refreshSettings('focus'); });
         // Back or Forward: the dialog over the page left closes as the
         // history moves, before the page gone to renders (App.navigate
         // closes it too; this is sooner, so nothing of the view left is
@@ -2992,23 +3338,31 @@ const App = {
             // Escape: close modal (not the Escape that closes a date
             // field's calendar: utils.js escapeLeavesPicker, NEW-33)
             if (e.key === 'Escape' && !escapeLeavesPicker(e)) { closeModal(); }
+            // Ctrl+F (⌘F) in the desktop window, which has no find bar of
+            // its own: Find on this screen (find.js), over a dialog too,
+            // where it finds in the dialog. In a browser it is the
+            // browser's find in page, left alone (#695). Ctrl+G (⌘G) and
+            // F3, with Shift for back, step through the matches while the
+            // bar is open; its own keys (Escape, Enter) stay in the bar.
+            if (window.FindBar && App.inDesktopShell()) {
+                if (FindBar.isFindKey(e)) { e.preventDefault(); FindBar.open(); return; }
+                const step = FindBar.isOpen() ? FindBar.stepKey(e) : 0;
+                if (step) { e.preventDefault(); FindBar.enter(step); return; }
+            }
             // Ctrl+K (⌘K on a Mac, which did nothing: NEW-41) or /: focus
             // search (when not in an input). Not while a dialog is open: it
             // is modal, the search lies under its overlay, and its hits
             // opened behind the dialog where they could be neither read nor
             // clicked (macOS gate NEW-45). Close the dialog, then search.
-            // Ctrl+F (⌘F) too in the desktop window, which has no find bar
-            // for it to open (#695); in a browser it is the browser's.
-            const desktopFind = (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'f' || e.key === 'F') && App.inDesktopShell();
-            if (((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'k') || desktopFind || (e.key === '/' && !e.target.closest('input,textarea,select'))) {
+            if (((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'k') || (e.key === '/' && !e.target.closest('input,textarea,select'))) {
                 const overlay = $('#modal-overlay');
-                if (overlay && !overlay.classList.contains('hidden')) { if (e.key === 'k' || desktopFind) e.preventDefault(); return; }
+                if (overlay && !overlay.classList.contains('hidden')) { if (e.key === 'k') e.preventDefault(); return; }
                 const search = $('#global-search');
                 if (search) { search.focus(); e.preventDefault(); }
             }
         });
 
-        // the search box's keys, once the desktop window says it is one
+        // the search box's keys, once the desktop window is ready
         window.addEventListener('pywebviewready', () => App.labelSearchKeys());
 
         // Close search dropdown on click outside
@@ -3034,7 +3388,12 @@ const App = {
         // to replace): the first page waited for neither, so a sign-in that
         // must set its password got the dashboard's 403 painted over the
         // form (2.24.0 round 2, NEW-149 on the Mac).
-        Promise.all([App.loadCompanySettings(), App.initSystemInfo()]).then(() => {
+        // The Fast Rack's list (#912) is read alongside: the bar is drawn
+        // from it once the role and the company's kind are known
+        // (applyTerminology), before the first page; until then the shipped
+        // buttons show. It never rejects.
+        const rack = typeof FastRack !== 'undefined' ? FastRack.load() : null;
+        Promise.all([App.loadCompanySettings(), App.initSystemInfo(), rack]).then(() => {
             App.applyTerminology();
             App.renderOpenTabs();  // the session's open screens (#336)
             App.navigate(location.hash || '#/');
@@ -3069,6 +3428,13 @@ const App = {
      * it reloads the page after login so this runs again authenticated.
      * The whole thing is best-effort; failures leave the footer as-is.
      */
+    // "Version 2.32.0+0123456789ab" from /api/system, or the bare version
+    // when the build does not know its commit; null with no version.
+    buildLabel(info) {
+        if (!info || !info.version) return null;
+        return `Version ${info.build_version || info.version}`;
+    },
+
     async initSystemInfo() {
         try {
             let res = await fetch('/api/system', { credentials: 'same-origin' });
@@ -3088,6 +3454,17 @@ const App = {
                     if (el) el.textContent = label;
                 });
             }
+            // About names the build (#816): <version>+<sha>, the same string
+            // the smoke test and Contact support's diagnostics carry, so two
+            // builds of one release can be told apart.
+            const build = App.buildLabel(info);
+            const aboutVersion = $('#splash-version');
+            if (aboutVersion && build) {
+                aboutVersion.textContent = build;
+                aboutVersion.hidden = false;
+            }
+            const footer = $('#app-version-footer');
+            if (footer && build) footer.title = build;
             if (info.server_mode) {
                 // Serving the LAN: the deployment announces itself.
                 document.querySelectorAll('.sidebar-edition, .splash-subtitle')

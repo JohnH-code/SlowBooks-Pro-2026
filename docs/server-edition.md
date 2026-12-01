@@ -21,7 +21,11 @@ download, free either way.
   employee list stays visible to bookkeeper and read-only sign-ins as a
   directory (names, activity, work state) with pay, tax elections and
   addresses blanked; an accountant's sign-in sees no employee records at
-  all. Time entries and time off remain daily books.
+  all. Time entries and time off remain daily books. **An estimate's cost
+  side is the contractor's own** (#824): a read-only or accountant sign-in
+  reads estimates without each line's unit cost and markup, the packages'
+  cost, the cost of work, the budget cost and the estimate's cost, profit
+  and margin; a bookkeeper reads them.
 - Every change in the audit log says **who** made it.
 - The company stays **one file** — backup is copy, undo is restore.
 
@@ -117,6 +121,16 @@ starts it again at the end instead of offering to open the desktop window
 and the window it opened then held port 3001). Running the install script
 again does the same and re-registers the task against the installed exe.
 
+**A company file from before 2.29.0.** From 2.32.0 on, the server
+upgrades a company file only from 2.29.0 or later. A file nobody has opened
+since an earlier release is not served, and is left as it is; the console
+and the company picker say: "This company file is from before SlowBooks Pro
+2.29.0. Open it once with 2.31.14, then upgrade:
+https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/releases/tag/v2.31.14".
+Run the 2.31.14 installer, open the file once, then run the current
+installer again. The install guide has the steps:
+[Upgrading a company file from before 2.29.0](../INSTALL.md#upgrading-a-company-file-from-before-2290).
+
 **Stopping and starting**, from an elevated prompt:
 
 ```powershell
@@ -128,6 +142,21 @@ A setting for the server (`SLOWBOOKS_UPDATE_CHECK=0`,
 `COMPANY_FILE_ENCRYPTION_SECRET`) goes in `C:\ProgramData\SlowBooksPro\.env`,
 then stop and start the task; a per-user environment variable never reaches
 the SYSTEM task.
+
+**The server switch.** The server's `.env` carries
+`SLOWBOOKS_SERVER_EDITION=1` and `APP_DEBUG=false`, written by the server
+each time it starts (2.32.0). The switch lets the server start on plain
+HTTP, which the office network needs, and nothing else: debug stays off,
+and the checks on the encryption keys still run. Leave both lines as they
+are.
+
+**Upgrading a server set up before 2.32.0.** Its `.env` has `APP_DEBUG=true`
+instead, which was how the server got past the HTTPS check: it also turned
+off every other start-up check. Nothing needs doing: the first start after
+the update rewrites the line to `APP_DEBUG=false` and adds
+`SLOWBOOKS_SERVER_EDITION=1`. A server run some other way (from source, or
+with its own `.env`) that still has `APP_DEBUG=true` keeps starting, but use
+`SLOWBOOKS_SERVER_EDITION=1` instead and take `APP_DEBUG=true` out.
 
 ## Adding your team
 
@@ -176,13 +205,83 @@ charset=utf-8`), so a client that would otherwise guess the encoding, such
 as Windows PowerShell 5.1's `Invoke-RestMethod`, reads a dash or an accented
 name as stored. CSV downloads are UTF-8 with a byte-order mark.
 
+**An AI agent** (Claude Desktop, Claude Code or any other program that speaks
+the Model Context Protocol) works the books through **SlowBooks Switchboard**,
+a separate, free program, `sbplive`, run on the agent's computer
+([download](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/releases), [the guide](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/blob/main/docs/GUIDE.md)). A **bookkeeper token** is what
+`sbplive setup` asks for (read-only for an agent that only reports); give
+setup this server's address, `https://` from the internet, or a plain
+`http://` address on the office network only. Switchboard does only what the
+token's role allows and sends nothing anywhere but this server; for Claude on
+the web, `sbplive serve-http` is a self-hosted door behind your own
+Cloudflare Tunnel ([the self-hosted door](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/blob/main/docs/REMOTE.md)), and nothing is reachable
+from outside unless you set it up. Settings → Connections → AI assistants
+has the same links.
+
+**Connect to AI assistant** (v2.32.0, #1087) does it with no second program:
+an administrator presses **Connect to AI assistant** under Settings →
+Connections → AI assistants, and this server links itself to the SlowBooks relay at
+`https://relay.sbplive.com`, makes a bookkeeper API token labelled
+`AI assistant (relay)` and holds the connection open itself. It dials out; no
+port is opened, and there is no account, email or password: linking keeps a
+random credential, with the token, in one file in the data folder readable
+by the server's user only. The panel shows the address to add as a
+connector in Claude or Grok, `https://relay.sbplive.com/mcp`, and a
+one-time sign-in code (ten minutes, once) to type on the relay's sign-in
+page. Disconnect closes the connection, unlinks and revokes every company's token. A
+non-administrator sees the state and nothing to press; no API token can
+reach it. It is made in one company; an administrator of each other
+company adds it there, with the **Add** button in that company's panel
+("Add Smith Plumbing to the AI connection"), and the assistant names which company's books it works in on
+every call. Showing a sign-in code, adding a company and Disconnect belong
+only to someone who is an administrator of every company on the connection:
+on a server that means signing in with the same username and password as an
+administrator of each of them (the company switch's own check; a sign-in
+code is offered only while every one of them can answer now; Disconnect
+skips a company that cannot be opened now only for the person who added it;
+for a connection made in beta.1, the person who made its token). A
+connection reaches up to 200 companies.
+A client
+company's administrator who is not one sees only that company, can take it
+off the connection, and never learns the other companies' names or how many
+there are. A company's access ends at once when the administrator who added
+it is deactivated or demoted there, or that person's sign-in reaches its end
+date; it is added again with **Add** in its own
+panel, by someone who is an administrator of it and of every other company on
+the connection. A token you make whose name starts with "AI assistant"
+(SlowBooks Switchboard's, for example) is held to the same rule. The
+connection's own tokens work only for the connection itself, inside
+SlowBooks Pro on this server: any other program that sends one is refused,
+from another computer or from this one, so a copy of the connection file is
+no use, and neither is a tunnel or a port forward into this server (one that
+reaches the app as `localhost`). When a company turns its token away, the server
+deletes that token's secret from the connection file at once (a moment later
+when another change to the connection is under way). A token reads
+only its own company from the company list and from the sign-in status. The
+sign-in screen itself (no token) still lists every company the server serves
+and their usernames, for the people choosing one: that is why the server
+belongs on a trusted network. The connection stays up while any
+company on it is served; a company that is not served now is said so on the
+panel, and the assistant is told so without anything being sent. On
+PostgreSQL the server serves one company, so the connection reaches only
+that one.
+The relay is free and comes with no guarantee: it may be slow, change, or
+stop, and it may not stay free without donations. A relay that cannot be
+reached never holds the server's start or a request to the books; the
+panel says so and the server keeps trying.
+
 What a token can do:
 
 - Whatever its role allows: **bookkeeper** (daily books), **accountant**
   (reads everything but payroll, HR and employee records; posts journal
   entries) or **read-only** (reports and lookups), exactly as for a person
   with that role. HR and payroll stay closed to all three unless the token
-  is let run payroll (below).
+  is let run payroll (below). An accountant or read-only token reads an
+  estimate (`GET /api/estimates`, `GET /api/estimates/<id>`) without its cost
+  side: the fields `unit_cost`, `markup_pct`, `cost` (under
+  `totals.by_package`), `markup_base`, `budget_cost`, `cost_total`, `profit`
+  and `margin_pct` are left out of the answer; every other field is there.
+  A bookkeeper token gets them (#824).
 - With **Can make backups** ticked: make a backup (`POST /api/backups`), list
   this company's backups (`GET /api/backups`) and download one
   (`GET /api/backups/download/<file>`), on top of its role. A backup is the
@@ -276,9 +375,18 @@ and two people can work in two companies at the same time.
   up. Nobody else on the network can set up a company nobody has set up yet.
 - **API tokens** belong to the company they were made in. A token's request
   names that company with an `X-SlowBooks-Company: <file>.db` header; without
-  it, the request goes to the company the server was started for. A token
-  is its own principal, not its maker's session: by design it outlives the
-  deactivation of the user who made it, until it is revoked itself.
+  it, the request goes to the company the server was started for. A header
+  the server cannot honor (given twice, blank, not a company file's name, or
+  a company it does not serve now) is refused with "This server does not
+  serve that company for this request. Nothing was done.", never answered
+  from another company. Every answer to a token names the company it came
+  from in an `X-SlowBooks-Company-Served` header, and `GET /api/whoami` says
+  which company, role and label a token works under. A token is its own
+  principal, not its maker's session: by design it outlives the deactivation
+  of the user who made it, until it is revoked itself. The exception is a
+  token whose name starts with "AI assistant" (the AI assistant connection's
+  own, or one made for SlowBooks Switchboard): it stops working when the
+  administrator who made it is no longer an administrator of that company.
 - **Starting the server** brings every company in the list up to this version
   before it serves any of them. A company that cannot be brought up (a failed
   migration, or a file encrypted under its own recovery key, which only opens
@@ -317,8 +425,14 @@ whoever reaches it, and the session cookie travels unencrypted.
 
 - **Plain HTTP** — run this on a network you trust (an office LAN behind
   your router). TLS support is planned; until then see the section above.
+  `launcher.log` says so at every start ("SLOWBOOKS_SERVER_EDITION=1:
+  serving plain HTTP to the local network").
 - Comfortable for small teams (2–10 people). The database serializes
-  writes; hundreds of concurrent users is not the design target.
+  writes; hundreds of concurrent users is not the design target. The server
+  keeps a pool of 40 database connections for each company it serves, one
+  for each request it can work on at once; a bigger team that sees requests
+  queue can raise it with `SLOWBOOKS_DB_POOL_SIZE=80` in the `.env` beside
+  the other settings, then stop and start the task. It never goes below 40.
 - The update badge appears in-app as usual: opening the app asks
   dl.slowbookspro.com for the latest version, which tells that host the
   install's IP address and version. Set `SLOWBOOKS_UPDATE_CHECK=0` in

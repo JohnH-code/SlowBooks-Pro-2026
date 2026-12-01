@@ -1,5 +1,5 @@
 # ============================================================================
-# IIF Import Service — Parse Intuit Interchange Format files into Slowbooks
+# IIF Import Service — Parse Intuit Interchange Format files into SlowBooks
 #
 # Handles IIF files exported from QuickBooks 2003 Pro (and compatible versions).
 # The parser is forgiving: it skips unknown sections, tolerates missing fields,
@@ -30,6 +30,7 @@ from app.models.estimates import Estimate, EstimateLine, EstimateStatus
 from app.models.bills import Bill, BillLine, BillStatus
 from app.models.transactions import Transaction
 from app.services.account_label import label_for
+from app.services.column_fit import add_notes, fit_notes, fit_to_columns
 from app.services.csv_export import strip_formula_guard
 from app.services.iif_common import (
     IIF_SKIPPED_TYPES,
@@ -291,7 +292,7 @@ def _parse_decimal(s: str) -> Decimal:
         return Decimal("0")
 
 
-# Well-known IIF account names mapped to standard Slowbooks account numbers.
+# Well-known IIF account names mapped to standard SlowBooks account numbers.
 # Used as fallback when name-based lookup fails during import.
 _WELL_KNOWN_ACCOUNTS = {
     "accounts receivable": "1100",
@@ -477,7 +478,7 @@ def import_classes(db: Session, rows: list) -> dict:
 
 
 def import_accounts(db: Session, rows: list) -> dict:
-    """Import account rows from IIF into Slowbooks.
+    """Import account rows from IIF into SlowBooks.
 
     Handles colon-separated parent:child names by creating parents first.
     Skips accounts that already exist (matched by name or account_number).
@@ -818,40 +819,41 @@ def _create_opening_balance_entry(db: Session, balances: list) -> dict:
 
 
 def _customer_fields(row: dict) -> dict:
-    """A CUST row's contact fields, as Customer takes them. QuickBooks
-    keeps a customer's bill-to address in BADDR1-5 and the ship-to in
-    SADDR1-5 (an older file may have ADDR1-5)."""
-    a = _address(row, "BADDR")
-    if not any(a.values()):
-        a = _address(row)
-    sh = _address(row, "SADDR")
+    """A CUST row's contact fields, as Customer takes them. The bill-to is
+    QuickBooks' bill-to lines (BADDR1-5) when they hold more than the
+    customer's name, else ADDR1-5 read as the import always read them
+    (_addr_lines); the ship-to is the ship-to lines (SADDR1-5) when the row
+    has any (_list_address)."""
+    bill = _list_address(row, "BADDR") if _has_lines(row, "BADDR") else {}
+    if not any(bill.values()):
+        bill = _addr_lines(row, vendor=False)
     fields = dict(
         company=row.get("COMPANYNAME", "").strip() or None,
         email=row.get("EMAIL", "").strip() or None,
         phone=row.get("PHONE1", "").strip() or None,
         mobile=row.get("PHONE2", "").strip() or None,
-        bill_address1=a["street1"],
-        bill_address2=a["street2"],
-        bill_city=a["city"],
-        bill_state=a["state"],
-        bill_zip=a["zip"],
+        bill_address1=bill["address1"],
+        bill_address2=bill["address2"],
+        bill_city=bill["city"],
+        bill_state=bill["state"],
+        bill_zip=bill["zip"],
         terms=row.get("TERMS", "").strip() or "Net 30",
         tax_id=row.get("TAXID", "").strip() or None,
         credit_limit=_parse_decimal(row.get("LIMIT", "")) or None,
+        # a customer QuickBooks marks non-taxable stays so (#864); a row
+        # that says nothing is taxable, as before
+        is_taxable=row.get("TAXABLE", "").strip().upper() != "N",
         is_active=True,
     )
-    if a["country"]:
-        fields["bill_country"] = a["country"]
-    if any(sh.values()):
+    if _has_lines(row, "SADDR"):
+        ship = _list_address(row, "SADDR")
         fields.update(
-            ship_address1=sh["street1"],
-            ship_address2=sh["street2"],
-            ship_city=sh["city"],
-            ship_state=sh["state"],
-            ship_zip=sh["zip"],
+            ship_address1=ship["address1"],
+            ship_address2=ship["address2"],
+            ship_city=ship["city"],
+            ship_state=ship["state"],
+            ship_zip=ship["zip"],
         )
-        if sh["country"]:
-            fields["ship_country"] = sh["country"]
     return fields
 
 
@@ -929,6 +931,27 @@ def import_customers(db: Session, rows: list, sub_customers: bool = False) -> di
     return {"imported": imported, "errors": errors, "warnings": warnings}
 
 
+def _vendor_fields(row: dict) -> dict:
+    """A VEND row's contact fields, as Vendor takes them: ADDR1-5 read as
+    the import always read them, ADDR1 the company, except where that
+    reading is certainly wrong (_addr_lines)."""
+    a = _addr_lines(row, vendor=True)
+    return dict(
+        company=a["company"],
+        email=row.get("EMAIL", "").strip() or None,
+        phone=row.get("PHONE1", "").strip() or None,
+        fax=row.get("PHONE2", "").strip() or None,
+        address1=a["address1"],
+        address2=a["address2"],
+        city=a["city"],
+        state=a["state"],
+        zip=a["zip"],
+        terms=row.get("TERMS", "").strip() or "Net 30",
+        tax_id=row.get("TAXID", "").strip() or None,
+        is_active=True,
+    )
+
+
 def import_vendors(db: Session, rows: list) -> dict:
     """Import vendor rows from IIF."""
     imported = 0
@@ -948,23 +971,7 @@ def import_vendors(db: Session, rows: list) -> dict:
                 sp.rollback()
                 continue
 
-            a = _address(row)
-            vend = Vendor(
-                name=name,
-                company=row.get("COMPANYNAME", "").strip() or None,
-                email=row.get("EMAIL", "").strip() or None,
-                phone=row.get("PHONE1", "").strip() or None,
-                fax=row.get("PHONE2", "").strip() or None,
-                address1=a["street1"],
-                address2=a["street2"],
-                city=a["city"],
-                state=a["state"],
-                zip=a["zip"],
-                **({"country": a["country"]} if a["country"] else {}),
-                terms=row.get("TERMS", "").strip() or "Net 30",
-                tax_id=row.get("TAXID", "").strip() or None,
-                is_active=True,
-            )
+            vend = Vendor(name=name, **_vendor_fields(row))
             db.add(vend)
             db.flush()
             sp.commit()
@@ -1547,18 +1554,27 @@ def _import_ledger_block(
     name = trns.get("NAME", "").strip()
     description = memo or name or trns_type.title()
     lines = []
+    payees: list = []
     for i, (row, acct, amount) in enumerate(resolved):
         if amount == 0:
             continue
-        lines.append(
-            {
-                "account_id": acct.id,
-                "debit": _q(amount) if amount > 0 else Decimal("0"),
-                "credit": _q(-amount) if amount < 0 else Decimal("0"),
-                "description": row.get("MEMO", "").strip() or description,
-                "class_id": block_class_id if i == 0 else line_classes[i - 1],
-            }
-        )
+        line = {
+            "account_id": acct.id,
+            "debit": _q(amount) if amount > 0 else Decimal("0"),
+            "credit": _q(-amount) if amount < 0 else Decimal("0"),
+            "description": row.get("MEMO", "").strip() or description,
+            "class_id": block_class_id if i == 0 else line_classes[i - 1],
+        }
+        # A line on A/R or A/P names its customer or vendor in QuickBooks
+        # (#897): kept, so the aging and the balance read it as theirs.
+        named = _control_line_party(db, acct, row.get("NAME", "").strip() or name)
+        if named is not None:
+            kind, party = named
+            if kind == "customer":
+                line["customer_id"] = party.id
+            else:
+                payees.append(party)
+        lines.append(line)
     if len(lines) < 2:
         raise DataProblem(f"{label}: an entry needs two lines or more")
     key = _block_key(entry_date, lines, doc_num)
@@ -1589,8 +1605,41 @@ def _import_ledger_block(
         is_adjusting=adjusting and trns_type == "GENERAL JOURNAL",
         posted_by=posted_by,
     )
+    vendors = {v.id: v for v in payees}
+    if len(vendors) == 1:
+        txn.vendor_id = next(iter(vendors))
+    elif len(vendors) > 1 and warnings is not None:
+        warnings.append(
+            f"{label}: its Accounts Payable lines name {len(vendors)} vendors; "
+            "an entry here keeps one, so they were left unnamed. Books Check "
+            "lists them; move each to a bill."
+        )
     db.flush()
     return txn
+
+
+def _control_line_party(db: Session, acct, name: str):
+    """("customer", Customer) for a line on Accounts Receivable whose NAME
+    is a customer here, ("vendor", Vendor) for one on Accounts Payable whose
+    NAME is a vendor; None otherwise (#897)."""
+    from app.services.control_accounts import (
+        PAYABLE,
+        RECEIVABLE,
+        is_receivable_or_payable,
+    )
+
+    which = is_receivable_or_payable(acct)
+    if which is None or not name:
+        return None
+    if which == RECEIVABLE:
+        customer = _named(db, Customer, name)
+        if customer is None and ":" in name:
+            customer, _job = resolve_customer_and_job(db, name, create=False)
+        return ("customer", customer) if customer is not None else None
+    if which == PAYABLE:
+        vendor = _named(db, Vendor, name)
+        return ("vendor", vendor) if vendor is not None else None
+    return None
 
 
 def _import_deposit(
@@ -2264,250 +2313,11 @@ def _import_estimate(
     return estimate
 
 
-# A Canadian postal code (A1A 1A1) and the provinces' and territories'
-# codes; a US ZIP (12345 or 12345-6789).
-_CA_POSTAL = re.compile(r"^[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d$")
-_US_ZIP = re.compile(r"^\d{5}(-\d{4})?$")
-_PROVINCES = {
-    "alberta": "AB",
-    "british columbia": "BC",
-    "manitoba": "MB",
-    "new brunswick": "NB",
-    "newfoundland and labrador": "NL",
-    "newfoundland": "NL",
-    "nova scotia": "NS",
-    "northwest territories": "NT",
-    "nunavut": "NU",
-    "ontario": "ON",
-    "prince edward island": "PE",
-    "quebec": "QC",
-    "québec": "QC",
-    "saskatchewan": "SK",
-    "yukon": "YT",
-}
-_STATES = {
-    "alabama": "AL",
-    "alaska": "AK",
-    "arizona": "AZ",
-    "arkansas": "AR",
-    "california": "CA",
-    "colorado": "CO",
-    "connecticut": "CT",
-    "delaware": "DE",
-    "district of columbia": "DC",
-    "florida": "FL",
-    "georgia": "GA",
-    "hawaii": "HI",
-    "idaho": "ID",
-    "illinois": "IL",
-    "indiana": "IN",
-    "iowa": "IA",
-    "kansas": "KS",
-    "kentucky": "KY",
-    "louisiana": "LA",
-    "maine": "ME",
-    "maryland": "MD",
-    "massachusetts": "MA",
-    "michigan": "MI",
-    "minnesota": "MN",
-    "mississippi": "MS",
-    "missouri": "MO",
-    "montana": "MT",
-    "nebraska": "NE",
-    "nevada": "NV",
-    "new hampshire": "NH",
-    "new jersey": "NJ",
-    "new mexico": "NM",
-    "new york": "NY",
-    "north carolina": "NC",
-    "north dakota": "ND",
-    "ohio": "OH",
-    "oklahoma": "OK",
-    "oregon": "OR",
-    "pennsylvania": "PA",
-    "rhode island": "RI",
-    "south carolina": "SC",
-    "south dakota": "SD",
-    "tennessee": "TN",
-    "texas": "TX",
-    "utah": "UT",
-    "vermont": "VT",
-    "virginia": "VA",
-    "washington": "WA",
-    "west virginia": "WV",
-    "wisconsin": "WI",
-    "wyoming": "WY",
-}
-_CA_PROVINCES = set(_PROVINCES.values())
-_US_STATES = set(_STATES.values())
-_REGION_NAMES = sorted({**_PROVINCES, **_STATES}, key=len, reverse=True)
-_POSTAL_END = re.compile(
-    r"^(?P<rest>.*?)[,\s]+"
-    r"(?P<zip>[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d|\d{5}(?:-\d{4})?)$"
-)
-_COUNTRY_LINE = {
-    "canada": "CA",
-    "ca": "CA",
-    "usa": "US",
-    "us": "US",
-    "u.s.a": "US",
-    "united states": "US",
-    "united states of america": "US",
-}
-# other countries QuickBooks addresses name in a free line ("Wildey, St
-# Michael, Barbados"), and their postal codes on a line of their own
-_OTHER_COUNTRIES = {
-    "barbados": "BB",
-    "bahamas": "BS",
-    "bermuda": "BM",
-    "cayman islands": "KY",
-    "jamaica": "JM",
-    "mexico": "MX",
-    "united kingdom": "GB",
-    "england": "GB",
-    "france": "FR",
-    "germany": "DE",
-}
-_POSTAL_ONLY = re.compile(r"^[A-Za-z0-9]{2,4}[ -]?[A-Za-z0-9]{2,6}$")
-
-
-def _city_line(line: str):
-    """(city, province or state code, postal code) from "Oakville, ON  L6J
-    1P5", "Toronto ON M2N 1M6", "Vaughan, Ontario, L4K 0A4", "Richmond Hill
-    Ontario L4S2A3" or "Buffalo, New York 14202"; None if it isn't one."""
-    m = _POSTAL_END.match(line.strip())
-    if not m:
-        return None
-    rest = m.group("rest").strip().rstrip(",").strip()
-    zipcode = m.group("zip").upper()
-    if _CA_POSTAL.match(zipcode):
-        zipcode = zipcode.replace(" ", "")
-        zipcode = f"{zipcode[:3]} {zipcode[3:]}"
-    low = rest.lower()
-    for name in _REGION_NAMES:
-        if low.endswith(name) and (
-            len(low) == len(name) or low[-len(name) - 1] in ", "
-        ):
-            code = _PROVINCES.get(name) or _STATES[name]
-            city = rest[: len(rest) - len(name)].strip().rstrip(",").strip()
-            return city or None, code, zipcode
-    m2 = re.match(r"^(?P<city>.*?)[,\s]+(?P<st>[A-Za-z]{2})\.?$", rest)
-    if m2 and m2.group("st").upper() in (_CA_PROVINCES | _US_STATES):
-        city = m2.group("city").strip().rstrip(",").strip()
-        return city or None, m2.group("st").upper(), zipcode
-    return None
-
-
-def _foreign_line(line: str):
-    """(city, region, country code) from "Wildey, St Michael, Barbados";
-    None if the line names no country kept above."""
-    for name, code in _OTHER_COUNTRIES.items():
-        m = re.search(rf"[,\s]*\b{re.escape(name)}\.?$", line, re.IGNORECASE)
-        if m:
-            parts = [p.strip() for p in line[: m.start()].split(",") if p.strip()]
-            city = parts[0] if parts else None
-            region = ", ".join(parts[1:]) or None
-            return city, region, code
-    return None
-
-
-def _name_line(line: str, names: set):
-    """None if ``line`` isn't the contact's name; otherwise what the line
-    adds to it ("" if nothing). QuickBooks' first address line is who it
-    goes to: the name ("RE/MAX Premier Inc"), the name in full where the
-    list's name is cut short ("Dunlop Developments (Barrie) Inc."), or the
-    name and someone to attend ("Eshel Law Firm - Selvi Pavelendram",
-    "SBMB Law - attn Kim Simpson")."""
-    low = line.lower()
-    for name in sorted(names, key=len, reverse=True):
-        if not low.startswith(name):
-            continue
-        rest = line[len(name) :]
-        if rest and name[-1:].isalnum() and rest[0].isalnum():
-            rest = re.sub(r"^\w+", "", rest)  # the rest of a word cut short
-        rest = rest.strip(" .,-–:;").strip()
-        rest = re.sub(r"^(attn|attention|c/o)\b[.:]?\s*", "", rest, flags=re.I)
-        return rest.strip()
-    return None
-
-
-def _address(row: dict, prefix: str = "ADDR") -> dict:
-    """A list row's address as Slowbooks keeps it (John's build).
-
-    QuickBooks keeps up to five free lines (ADDR1-5 on a vendor, BADDR1-5
-    and SADDR1-5 on a customer), and how they are used varies: "Name /
-    street / City, Prov  Postal" on one, "street / City, Province, Postal /
-    Attn: …" on the next. A first line that is the name or company name is
-    left off; a line that is a country gives the country; the line that
-    reads as a city, province and postal code (or city, state and ZIP, or
-    a city and another country, its postal code on the next line) gives
-    those; every other line is the street, in order (a second and later
-    line join Address 2)."""
-    lines = [
-        row.get(f"{prefix}{i}", "").strip().strip('"').strip() for i in range(1, 6)
-    ]
-    lines = [ln for ln in lines if ln]
-    names = {
-        row.get(k, "").strip().strip('"').lower()
-        for k in ("NAME", "COMPANYNAME", "PRINTAS")
-    } - {""}
-    attn = None
-    if lines:
-        attn = _name_line(lines[0], names)
-        if attn is not None:
-            lines = lines[1:]
-    country = None
-    kept = []
-    for ln in lines:
-        key = ln.lower().strip(".").strip()
-        if key in _COUNTRY_LINE:
-            country = _COUNTRY_LINE[key]
-        elif key in _OTHER_COUNTRIES:
-            country = _OTHER_COUNTRIES[key]
-        else:
-            kept.append(ln)
-    lines = kept
-    city = state = zipcode = None
-    for i in range(len(lines) - 1, -1, -1):
-        found = _city_line(lines[i])
-        if found:
-            city, state, zipcode = found
-            lines = lines[:i] + lines[i + 1 :]
-            if country is None:
-                country = "CA" if state in _CA_PROVINCES else "US"
-            break
-    else:
-        for i in range(len(lines) - 1, -1, -1):
-            found = _foreign_line(lines[i])
-            if found:
-                city, state, country = found
-                nxt = lines[i + 1] if i + 1 < len(lines) else ""
-                if nxt and _POSTAL_ONLY.match(nxt) and any(c.isdigit() for c in nxt):
-                    zipcode = nxt.upper()
-                    lines = lines[:i] + lines[i + 2 :]
-                else:
-                    lines = lines[:i] + lines[i + 1 :]
-                break
-    if attn:
-        lines.append(f"Attn: {attn}")
-    return {
-        "street1": lines[0] if lines else None,
-        "street2": ", ".join(lines[1:]) or None,
-        "city": city,
-        "state": state,
-        "zip": zipcode,
-        "country": country,
-    }
-
-
 def _parse_city_state_zip(s: str) -> tuple:
     """Parse 'City, State ZIP' string into components."""
     city, state, zipcode = "", "", ""
     if not s:
         return city, state, zipcode
-    found = _city_line(s)
-    if found:  # "Oakville, ON  L6J 1P5": the postal code is two words
-        return found[0] or "", found[1], found[2]
 
     # Try "City, State ZIP" pattern
     if "," in s:
@@ -2526,6 +2336,211 @@ def _parse_city_state_zip(s: str) -> tuple:
         city = s.strip()
 
     return city, state, zipcode
+
+
+# QuickBooks keeps five free address lines. The import reads ADDR1-5 by
+# position, as it always has (ADDR1 the company or name, ADDR2-3 the street,
+# ADDR4 the city line), and departs from that only where the old reading is
+# certainly wrong: a line that is certainly a street or a city line, by the
+# strict patterns below. Nothing looser is guessed at.
+
+# the states, DC, the territories, the freely associated states and the
+# military's APO/FPO codes, which take a US ZIP code
+_US_CODES = frozenset(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN "
+    "MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA "
+    "WV WI WY PR GU VI AS MP FM MH PW AA AE AP".split()
+)
+# the Canadian provinces and territories, which take a postal code (A1A 1A1)
+_CA_CODES = frozenset("AB BC MB NB NL NS NT NU ON PE QC SK YT".split())
+# "City, ST 12345", "City ST 12345-6789", "City, ST A1A 1A1": a city with no
+# digits or commas, a two-letter code, a ZIP or postal code
+_CITY_LINE = re.compile(
+    r"^(?P<city>[^\W\d_][^\W\d_ .'-]*(?:[ .'-]+[^\W\d_][^\W\d_.'-]*)*\.?)"
+    r"(?P<sep>\s*,\s*|\s+)(?P<st>[A-Za-z]{2})\s+"
+    r"(?:(?P<zip>\d{5}(?:-\d{4})?)|(?P<postal>[A-Za-z]\d[A-Za-z] ?\d[A-Za-z]\d))$"
+)
+# words that label a reference number, not a city ("Store ID 55012",
+# "Ref PA 19103"); a city line holding one is not a city line
+_LABELS = frozenset(
+    "id ref acct account customer member store dept attn net tax invoice "
+    "lockbox suite ste unit apt bldg floor vendor vend client supplier cust "
+    "job order site employee route rep box bin".split()
+)
+# state codes that are also English words ("Vendor ID 55012", "Due IN
+# 46204", "Call ME 04101"): with no comma before them, a line ending in one
+# is not certainly a city line
+_WORD_CODES = frozenset("ID IN ME OR OK HI AS".split())
+# a house number, a street name and a street type ("1200 Lakeshore Road",
+# "4631 W Indian Trail", "12 Oak St NW"), or a P.O. box; a company named with
+# a number ("84 Lumber Company", "3M Company") is not one
+_STREET = re.compile(
+    r"^(?:\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?(?:\s+\S+)+?\s+"
+    r"(?:st|street|ave|av|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|way"
+    r"|ct|court|pl|place|pkwy|parkway|hwy|highway|cir|circle|ter|terrace"
+    r"|trl|trail|sq|square|pike)\.?(?:\s+(?:n|s|e|w|ne|nw|se|sw)\.?)?$"
+    r"|p\.?\s?o\.?\s?box\s+\S|post\s+office\s+box\s+\S)",
+    re.IGNORECASE,
+)
+# a line that starts like a street, suffix or not ("2877 S Rosebush", "PO
+# Box 7"): a bill-to or ship-to first line like this is kept when no other
+# line of the block starts like one (it is the only street, _only_street)
+_HOUSE = re.compile(
+    r"^(?:\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?\s+\S"
+    r"|p\.?\s?o\.?\s?box\s+\S|post\s+office\s+box\s+\S)",
+    re.IGNORECASE,
+)
+# a unit line: "Suite 200", "Ste. 5", "Apt 4B", "Unit 12", "# 7"
+_UNIT = re.compile(
+    r"^(?:(?:suite|ste|apt|unit)\.?\s*#?\s*|#\s*)[A-Za-z0-9-]+$", re.IGNORECASE
+)
+
+
+def _strict_city_line(line: str):
+    """(city, state, ZIP) from a line that is certainly a city line, as
+    written; None for anything else."""
+    m = _CITY_LINE.match(line.strip())
+    if not m or _LABELS & set(_plain(m.group("city")).split()):
+        return None
+    st = m.group("st")
+    if "," not in m.group("sep") and st.upper() in _WORD_CODES:
+        return None
+    if m.group("zip") and st.upper() in _US_CODES:
+        return m.group("city"), st, m.group("zip")
+    if m.group("postal") and st.upper() in _CA_CODES:
+        return m.group("city"), st, m.group("postal")
+    return None
+
+
+def _street_first(row: dict, lines: list, vendor: bool) -> int:
+    """The index of the city line when ADDR1 is certainly a street (a
+    street-first address); 0 otherwise. ADDR1 is a street (_STREET), is not
+    the row's name, company or print-as name (for a vendor, not the start of
+    one, nor one the start of it), and the very next line (or the one after
+    a unit line) is a city line, with no other city line below it and no
+    city, state and ZIP the old reading found on ADDR4."""
+    first = _plain(lines[0])
+    names = {_plain(row.get(k, "")) for k in ("NAME", "COMPANYNAME", "PRINTAS")} - {""}
+    if not _STREET.match(lines[0]) or first in names:
+        return 0
+    if vendor and any(n.startswith(first) or first.startswith(n) for n in names):
+        return 0
+    at = 2 if _UNIT.match(lines[1]) else 1
+    if not _strict_city_line(lines[at]):
+        return 0
+    if any(_strict_city_line(ln) for ln in lines[at + 1 :] if ln):
+        return 0
+    if all(_parse_city_state_zip(lines[3])):
+        # the old reading found a city, state and ZIP on ADDR4: it stands
+        return 0
+    return at
+
+
+def _addr_lines(row: dict, vendor: bool) -> dict:
+    """ADDR1-5 as the import always read them: ADDR1 a vendor's company (a
+    customer's name line, left off), ADDR2 and ADDR3 the street, ADDR4 split
+    into city, state and ZIP (_parse_city_state_zip). A filled company name
+    column is the company. It departs from that only where the old reading
+    is certainly wrong:
+
+    - street-first (_street_first): ADDR1 is the street and the city line
+      gives the city, state and ZIP; every other line stays a street line;
+    - ADDR4 a city line (_strict_city_line): it is split by the pattern, so
+      "Ottawa, ON  K1A 0B1" keeps its postal code whole and "Bayshore CA
+      94326" is split at all;
+    - ADDR4 empty and the last line the only city line: it gives the city,
+      state and ZIP instead of staying a street line.
+
+    A vendor's company name column is the company when ADDR1 is empty or
+    the same name; any other ADDR1 stays the company, as it always was."""
+    lines = [row.get(f"ADDR{i}", "").strip() for i in range(1, 6)]
+    company = row.get("COMPANYNAME", "").strip()
+    if vendor and lines[0] and lines[0].lower() != company.lower():
+        company = lines[0]
+    street = [lines[1], lines[2]]
+    city, state, zipcode = _parse_city_state_zip(lines[3])
+    at = _street_first(row, lines, vendor)
+    if at:
+        if vendor:
+            company = row.get("COMPANYNAME", "").strip()
+        city, state, zipcode = _strict_city_line(lines[at])
+        rest = [ln for i, ln in enumerate(lines[1:], 1) if ln and i != at]
+        street = [lines[0], ", ".join(rest)]
+    elif _strict_city_line(lines[3]):
+        city, state, zipcode = _strict_city_line(lines[3])
+    elif not lines[3]:
+        filled = [i for i in (1, 2, 4) if lines[i]]
+        cities = [i for i in range(5) if _strict_city_line(lines[i])]
+        if filled and cities == filled[-1:]:
+            city, state, zipcode = _strict_city_line(lines[filled[-1]])
+            if filled[-1] < 3:
+                street[filled[-1] - 1] = ""
+    return {
+        "company": company or None,
+        "address1": street[0] or None,
+        "address2": street[1] or None,
+        "city": city or None,
+        "state": state or None,
+        "zip": zipcode or None,
+    }
+
+
+def _has_lines(row: dict, prefix: str) -> bool:
+    return any(row.get(f"{prefix}{i}", "").strip() for i in range(1, 6))
+
+
+def _plain(text: str) -> str:
+    """A name with its case, punctuation and runs of spaces set aside."""
+    return " ".join(re.sub(r"[^\w\s]", "", text.lower()).split())
+
+
+def _row_names(row: dict) -> set:
+    """The ways a customer's first bill-to or ship-to line can be its name:
+    the list name, either part of a "Parent:Sub" name, the company, the
+    print-as name, and First [M] Last or Last, First."""
+    name = row.get("NAME", "")
+    first, mid, last = (
+        row.get(k, "").strip() for k in ("FIRSTNAME", "MIDINIT", "LASTNAME")
+    )
+    names = [name, *name.split(":"), row.get("COMPANYNAME", ""), row.get("PRINTAS", "")]
+    if first and last:
+        names += [f"{first} {last}", f"{first} {mid} {last}", f"{last}, {first}"]
+    return {_plain(n) for n in names} - {""}
+
+
+def _only_street(lines: list) -> bool:
+    """The first line starts like a street (_HOUSE) and no other line does.
+    Such a line is kept even when it is the customer's name: a job or a
+    property named after its street ("2877 S Rosebush", "12 Larkspur Ln")
+    has no other street line, and leaving it off would lose the street. A
+    customer named "84 Lumber" with its street on a later line is not one."""
+    return bool(_HOUSE.match(lines[0])) and not any(
+        _HOUSE.match(ln) for ln in lines[1:]
+    )
+
+
+def _list_address(row: dict, prefix: str) -> dict:
+    """A customer's bill-to (BADDR1-5) or ship-to (SADDR1-5): a first line
+    that is the customer's name (_row_names) is left off, unless it is the
+    block's only street line (_only_street), the one city line
+    (_strict_city_line) gives the city, state and ZIP (two or more give
+    none), and every other line is the street, in order (the first one
+    Address 1, the rest Address 2)."""
+    lines = [row.get(f"{prefix}{i}", "").strip() for i in range(1, 6)]
+    lines = [ln for ln in lines if ln]
+    if lines and not _only_street(lines) and _plain(lines[0]) in _row_names(row):
+        lines = lines[1:]
+    city = state = zipcode = None
+    cities = [i for i, ln in enumerate(lines) if _strict_city_line(ln)]
+    if len(cities) == 1:
+        city, state, zipcode = _strict_city_line(lines.pop(cities[0]))
+    return {
+        "address1": lines[0] if lines else None,
+        "address2": ", ".join(lines[1:]) or None,
+        "city": city,
+        "state": state,
+        "zip": zipcode,
+    }
 
 
 # ============================================================================
@@ -2643,6 +2658,26 @@ def validate_iif(content: str) -> dict:
             report["errors"].append(f"Vendor row {i + 1}: missing NAME")
             report["valid"] = False
 
+    # A value longer than its column is cut to fit on import, and said so:
+    # the same sentences before the person decides (column_fit)
+    for section, model, fields in (
+        ("CUST", Customer, _customer_fields),
+        ("VEND", Vendor, _vendor_fields),
+    ):
+        for row in parsed.get(section, []):
+            name = row.get("NAME", "").strip()[:200]
+            if not name or (section == "CUST" and split_customer_job(name)[1]):
+                # a "Customer:Job" row is a job, or a sub-customer under its
+                # own name, as the person importing chooses: said on import
+                continue
+            try:
+                record = model(name=name, **fields(row))
+            except Exception:
+                continue  # the import names the row it cannot read
+            for sentence in fit_notes(record):
+                if sentence not in report["warnings"]:
+                    report["warnings"].append(sentence)
+
     # Validate items
     for i, row in enumerate(parsed.get("INVITEM", [])):
         name = row.get("NAME", "").strip()
@@ -2717,7 +2752,31 @@ def import_all(
     posted_by: str = None,
     sub_customers: bool = False,
 ) -> dict:
-    """Import an entire IIF file into Slowbooks.
+    """Import an entire IIF file (see _import_all). A value longer than its
+    column is cut to the column's length and the answer says so
+    (column_fit): PostgreSQL refuses the row otherwise."""
+    cut: list[str] = []
+    with fit_to_columns(db, cut):
+        result = _import_all(
+            db,
+            content,
+            retitle_names=retitle_names,
+            adjusting=adjusting,
+            posted_by=posted_by,
+            sub_customers=sub_customers,
+        )
+    return add_notes(result, cut)
+
+
+def _import_all(
+    db: Session,
+    content: str,
+    retitle_names: bool = False,
+    adjusting: bool = False,
+    posted_by: str = None,
+    sub_customers: bool = False,
+) -> dict:
+    """Import an entire IIF file into SlowBooks.
 
     Processes in dependency order: classes -> accounts -> customers ->
     vendors -> items -> transactions.

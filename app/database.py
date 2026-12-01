@@ -7,28 +7,59 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+import os
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from starlette.requests import HTTPConnection
 
 from app.config import DATABASE_URL
 
-# Pool tuning rationale (Phase 9.6 perf pass):
-#   pool_size=10        small base pool; most requests are short-lived
-#   max_overflow=20     burst capacity when analytics + concurrent users hit
+# Pool tuning rationale (Phase 9.6 perf pass; sized to the thread pool, #959):
+#   pool_size           one connection for every sync handler the thread pool
+#                       can run at once (anyio's default limiter is 40), so a
+#                       request waits for a thread, never for a connection
+#                       while it holds a thread; SLOWBOOKS_DB_POOL_SIZE raises
+#                       it on a server with more people than that
+#   max_overflow        burst capacity when analytics + concurrent users hit
 #   pool_recycle=1800   recycle every 30 min to avoid stale TCP idle kills
 #   pool_pre_ping=True  cheap SELECT 1 before each checkout; catches dead conns
 #   pool_use_lifo=True  reuse hottest conn first -> better CPU cache locality
-# SQLite URLs skip pool_size/max_overflow since SQLite uses a different strategy.
+# A SQLite file takes the same pool_size (its default of 5 + 10 overflow
+# stalled a server at 24 requests in flight, every one waiting 30 s for a
+# connection); :memory: keeps its own pool class and takes no size.
 _is_sqlite = DATABASE_URL.startswith("sqlite")
-_engine_kwargs = dict(pool_pre_ping=True)
-if not _is_sqlite:
-    _engine_kwargs.update(
-        pool_size=10,
-        max_overflow=20,
-        pool_recycle=1800,
-        pool_use_lifo=True,
-    )
+
+
+THREAD_POOL_SIZE = 40  # anyio's default limiter: the sync handlers run at once
+
+
+def _pool_size(default: int = THREAD_POOL_SIZE) -> int:
+    # never smaller than the thread pool (#966): a pool of 5 under 80
+    # requests at once stalled the whole server again
+    raw = (os.environ.get("SLOWBOOKS_DB_POOL_SIZE") or "").strip()
+    try:
+        return max(THREAD_POOL_SIZE, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def engine_kwargs(url: str) -> dict:
+    """The create_engine keyword arguments for a database URL (#959)."""
+    kwargs = dict(pool_pre_ping=True)
+    if not url.startswith("sqlite"):
+        kwargs.update(
+            pool_size=_pool_size(),
+            max_overflow=20,
+            pool_recycle=1800,
+            pool_use_lifo=True,
+        )
+    elif ":memory:" not in url:
+        kwargs.update(pool_size=_pool_size(), max_overflow=10)
+    return kwargs
+
+
+_engine_kwargs = engine_kwargs(DATABASE_URL)
 if _is_sqlite:
     # A company file may be encrypted (SQLCipher, #290). The engine takes
     # the sqlcipher3 module in place of sqlite3 and keys each connection
@@ -183,6 +214,16 @@ def company_engine(filename: str | None):
         return found
 
 
+def company_engine_is_open(filename: str | None) -> bool:
+    """Whether a session in this company would bind to an engine already
+    open (the started company's always is). Asking never opens a file: the
+    sign-in screen's logo (app/routes/auth.py) is never a reason to open,
+    unlock or upgrade a company file."""
+    if filename is None or filename == started_company_file():
+        return True
+    return filename in _company_engines
+
+
 def current_engine():
     """The engine of the company this request works in."""
     return company_engine(_served_company.get())
@@ -248,6 +289,18 @@ def get_db(request: HTTPConnection = None):
     frozen Windows runtime; the contextvar remains as a fallback for
     sessions created outside the request cycle)."""
     db = SessionLocal()
+    try:
+        if request is not None:
+            # an import's writes say which import made them (#894)
+            from app.services.request_context import import_source
+
+            source = import_source(
+                request.scope.get("method") or "", request.scope.get("path") or ""
+            )
+            if source:
+                db.info["audit_source"] = source
+    except Exception:
+        pass  # attribution must never break a request
     try:
         session = getattr(request, "session", None) if request is not None else None
         if isinstance(session, dict) and session.get("authenticated") is True:

@@ -1,5 +1,7 @@
 # Migrating from QuickBooks
 
+![A hare with a Q-shaped ear: the mark SlowBooks Pro puts on its From QuickBooks pages](img/hare-mark.png)
+
 SlowBooks imports QuickBooks data two ways, depending on which
 QuickBooks you're leaving:
 
@@ -41,6 +43,14 @@ QuickBooks Online's own export is enough, and needs no Intuit app at all.
 3. In SlowBooks: sidebar → **Migrate Data** → source **QuickBooks Online
    export** → upload the zip (or the workbooks inside it, or those saved as
    CSV) → **Dry run**, read the result, then **Import**.
+
+The zip is the export. Reports downloaded one at a time from the Reports
+page, such as the General Ledger or a chart of accounts report, are not
+it: the import reads the **Journal** inside the zip and leaves the General
+Ledger alone (it repeats the Journal by account), and the dry run says so
+when they come without the zip. The three reports it does read beside the
+zip are the Account List, the A/R Aging Detail and the A/P Aging Detail,
+below.
 
 What comes across:
 
@@ -100,11 +110,61 @@ invoice with its number, date, due date and open balance, and each payment
 not yet applied as an unapplied payment, so the A/R aging and every
 customer's balance are right; their postings move the open balance to 1100
 Accounts Receivable and touch no income, and "Accounts Receivable (A/R)"
-ends at zero. The dry run checks the report against the Journal and names
+ends at zero. A carried invoice has one summary line naming the QuickBooks
+Online invoice and no terms, so to resend one, send the customer QuickBooks
+Online's copy. The dry run checks the report against the Journal and names
 any difference. Already imported the zip without it? Upload both again: the
-journals are skipped and only the open invoices come across. Unpaid bills
-are entered after the import, against the imported "Accounts Payable"
-account.
+journals are skipped and only the open invoices come across.
+
+The payables side works the same way with QuickBooks Online's **A/P Aging
+Detail** report (Reports → Standard reports → What you owe → Accounts
+payable aging detail → Export → Export to Excel; the file is named
+`<Company>_A_P Aging Detail Report.xlsx`), uploaded with the zip as it
+downloads. The
+Journal's bills, bill payments and vendor credits land on 2000 Accounts
+Payable, so 2000 holds what is owed; the report brings the documents behind
+it. Each open **Bill** comes across as a bill with its vendor, number, date,
+due date and open balance (a bill partly paid there comes at its full
+amount with a bill payment for the part paid, so its open balance is the
+same); each **Vendor Credit** not yet applied as a vendor
+credit, dated as the report dates it (its Due date is empty there; one the
+report gives no number is numbered QBO-VC- and its date, QBO-VC-20261122
+say); each **Bill Payment (Check)** or **Bill Payment (Credit Card)** not
+yet applied as a bill payment applied to no bill. They post nothing of their
+own (the history already put their balance on 2000), so A/P Aging equals
+2000, every vendor's balance is their aging row, and Pay Bills offers the
+bills. A bill the report gives no number gets the number SlowBooks Pro
+would give it, from the vendor and the date. The report's aging headings,
+its "Total for" rows and its TOTAL row are not carried. The totals are
+formulas in the download; the import works TOTAL out from the sheet's own
+cells and refuses the report when the rows it read do not add up to it. The
+dates are read month first (MM/DD/YYYY), as QuickBooks Online writes them
+for a US company. A row is refused by its number when it has an amount but
+no date or type, no open balance, no vendor, or an open balance larger
+than its amount. A due date before the bill's own date, or a bill dated
+after the day the report was run, is carried as QuickBooks has it. A vendor name with a colon (a sub-vendor) that the Vendor
+list lacks is refused too. The vendor
+column is read under QuickBooks' Vendor display name,
+Vendor or Vendor full name, or the Supplier spellings some regions use; a
+vendor the report names that the Vendor list lacks is created. The dry run
+counts the bills, credits and payments, the vendors matched and created,
+and the total open balance, checks the total against what the Journal
+leaves on 2000 and says how far apart they are, and lists by its row number every row it does not carry (a
+transaction type other than those three, or an open balance the wrong way
+round for its type) and refuses an unreadable row by its number. A report
+with nothing open (its header and no rows) carries nothing and is no error.
+A report beside an export whose Balance Sheet has no Accounts Payable
+account is refused, with nothing imported: check that the report and the
+zip come from the same company.
+A void of a carried bill, vendor credit or bill payment moves its amount
+between 2000 and QuickBooks' own payable account ("Accounts Payable (A/P)",
+made then), so A/P Aging still equals 2000; a carried bill's lines and
+amount are not edited (its dates, terms and notes are). Without the report
+the payables come across as a balance on 2000 with no bills behind it, and
+the dry run says so. Importing again with the report afterward carries the
+bills, and clears the vendor names the first import put on the Journal's
+entries on 2000, so the balance is not counted twice; a document carried
+once is not carried again, even after its notes are edited or it is voided.
 
 ## Path 2 — QuickBooks Desktop (IIF files)
 
@@ -114,7 +174,9 @@ QuickBooks Desktop's built-in IIF export (`File → Utilities → Export →
 Lists to IIF Files`) covers **lists only**: chart of accounts,
 customers, vendors, items. Export those and drop each `.iif` file, one at
 a time, on **Interoperability → Import from IIF**; press **Validate**, which
-checks the file before anything is written, then **Import**.
+checks the file before anything is written, then **Import**. Employees
+are not read from the lists IIF, even when the file has them: add them on
+the **Employees** page.
 
 Names typed in ALL CAPS in QuickBooks come across as typed. If you'd rather
 have them in normal capitalization, Validate shows a few of the file's names
@@ -124,6 +186,42 @@ stay as typed (they are often part numbers), and nothing already in your
 books is renamed. Look over the examples first: a name that should stay in
 capitals (a company's initials) may not. A transactions file imported later
 still finds each name, whichever way it spells it.
+
+QuickBooks keeps five free address lines, and the import reads a vendor's
+(and a customer's, when its row has no bill-to lines beyond the name) the
+way it always has: the first line is the vendor's company (a customer's
+first line is who the bill goes to, and is left off), the second and third
+are the street, and the fourth is the city, state and ZIP. A vendor's
+company comes from the file's company name when the first line is empty or
+the same name; any other first line stays the company, so nothing on it is
+lost. The import reads the lines differently only where that reading is
+certainly wrong, and only for a city line it can be sure of: a city, a
+two-letter state or province code and a ZIP or postal code ("Springfield,
+IL 62704", "Springfield IL 62704-1234", "Ottawa, ON K1A 0B1"), where the
+city is not a label such as "Store ID" or "Ref". With no comma, a state
+code that is also an English word (ID, IN, ME, OR, OK, HI, AS) is not taken
+for one, so a note such as "Vendor ID 55012" stays a street line; write
+"Boise, ID 83702" with its comma. A vendor or customer
+entered street-first (a first line such as "1200 Lakeshore Road" or "P.O.
+Box 77", a house number, a street name and a street type, that is not the
+name, with such a city line right after it, or after a "Suite 200" line,
+and no other city line below it, nor a city, state and ZIP on the fourth
+line) comes in with that line as the street; the
+company then comes from the company name, or stays empty. A company named
+with a number ("84 Lumber Company") stays the company. When the fourth line
+is empty and the last line is the only such city line, it gives the city,
+state and ZIP. When the fourth line is such a city line, it is split by it,
+so a postal code such as "K1A 0B1" stays whole and a line with no comma is
+split at all. Everything else reads as before. A customer's bill-to and
+ship-to come from QuickBooks' bill-to and ship-to lines: a first line that
+is the customer's name (the list name, either part of a "Parent:Sub" name,
+the company, the print-as name or the person's first and last name) is left
+off, unless it starts with a house number or a P.O. box and no other line
+does: a job or a property named after its street ("2877 S Rosebush") has no
+other street line, so the line stays (a customer named "84 Lumber" with its
+street on the next line is still left off); the one such
+city line gives the city, state and ZIP (with two, neither is read); and
+every other line is kept as a street line, in order.
 
 Opening balances come with the **first** import of the lists. Importing the
 lists again later (to pick up new customers or vendors, say) posts none; the
@@ -152,25 +250,42 @@ two trial balances match.
 
 The simplest way to bring every transaction across: in QuickBooks Desktop,
 **Reports > Accountant & Taxes > Transaction Detail by Account**, set the
-dates to **one year** (see *One year per file* below), and save it as CSV:
-**Excel → Create New Worksheet → Create a comma separated values (.csv)
-file → Export** (keep the report's default columns).
-In **Customize Report → Filters → Account**, choose **All accounts**.
-That is a filter, not a column: do **not** add an **Account** column. The
-account-grouped report already names each account above its transactions.
-An account-grouped report with that added column is refused before import;
-export it again with the default columns and the All accounts filter.
+dates to **one year** (see *One year per file* below). Then, under
+**Customize Report → Display**, tick **Debit** and **Credit** (Amount and
+Balance may stay): QuickBooks' default for this report is one signed Amount
+column, and the import reads the two columns, where each line's debit or
+credit is explicit (#965). Under **Customize Report →
+Filters → Account**, choose **All accounts**. Save it as CSV: **Excel →
+Create New Worksheet → Create a comma separated values (.csv) file →
+Export**. A default export with Amount is refused as an unrecognized
+layout; export it again with Debit and Credit.
+The Account filter is a filter, not a column: do **not** add an **Account**
+column. The account-grouped report already names each account above its
+transactions. An account-grouped report with that added column is refused
+before import; export it again without it and with the All accounts filter.
 The refusal says:
 
 > This appears to be Transaction Detail by Account with an added Account column.
-> Nothing was imported. Export again using the default columns; set Customize
-> Report > Filters > Account > All accounts rather than adding an Account column.
+> Nothing was imported. Export again without the Account column, with Debit and
+> Credit ticked under Customize Report > Display; set Customize Report > Filters >
+> Account > All accounts rather than adding an Account column.
 
-Import your lists IIF first, then upload the report under
+Before importing, make a backup (**Settings → Backups → Backup / Restore →
+Create Backup**). Import your lists IIF first, then upload the report under
 **Interoperability → Import from Report CSV**. Every deposit, check,
 transfer, general journal entry and opening balance comes across as a
 journal entry with its date, number, name and memo, and each account ends
 with the balance QuickBooks shows. Uploading it again posts nothing twice.
+
+This report already holds every deposit, check, invoice and sales receipt,
+so do not also import Deposit Detail, Check Detail or the Invoice or Sales
+Receipt reports (under *Other transaction reports* below) for the same
+dates: those are for books not brought in this way, and importing one on
+top posts those transactions a second time. If that happens, the bank
+balance, A/R or income no longer matches QuickBooks' for the same dates (a
+doubled Deposit Detail also makes Books Check as of today flag Undeposited
+Funds); restore the backup you made before the import (Settings → Backups →
+Backup / Restore) and import only this report.
 
 The file is checked first. One that checks out imports at once. A row
 whose date or amount cannot be read refuses the whole file, every such row
@@ -265,9 +380,13 @@ showed "Check 1001 — Name: memo" as the payee; upgrading rewrites those
 entries the same way, and leaves any it cannot read back exactly as they
 were. Either way, uploading the same file again posts nothing twice.
 
-Journal entries carry the history; the A/R and A/P aging read invoices and
-bills, so a company that invoices in QuickBooks brings its open invoices in
-from the invoice report below.
+Journal entries carry the history. The receivables this report brings
+arrive as journal lines naming the customer, not as invoices: customer
+balances and the A/R total are right, but there is no invoice to resend,
+and the A/R Aging ages each one from its transaction date, not its due
+date, so an invoice not yet due can show as past due. Check the due dates
+in QuickBooks' own A/R Aging before sending a reminder; do not import the
+invoice report below for the same dates, which posts the invoices again.
 
 **Parent accounts with sub-accounts.** QuickBooks reports a parent account's
 own postings in a section it names "<Parent> - Other" (for example "Advertising
@@ -410,7 +529,11 @@ Desktop does not export transactions to IIF natively. Two other options:
 - **For sales receipts, deposits, and checks: a report CSV imports
   directly.** Four Desktop report exports upload straight into
   **Interoperability → Import from Report CSV** (the report type is
-  auto-detected):
+  auto-detected). They are for books not brought in by Transaction Detail
+  by Account, which already holds every deposit, check, invoice and sales
+  receipt: importing one of these for the same dates posts those
+  transactions a second time (see *Transactions: the Transaction Detail by
+  Account report* above for how to tell and how to undo it).
 
   - **Deposit Detail** (`Reports → Banking → Deposit Detail`) — each
     deposit imports as a journal entry moving its payments from
@@ -431,7 +554,7 @@ Desktop does not export transactions to IIF natively. Two other options:
   IIF) so account and item names resolve — deposit and check blocks
   whose accounts are missing are reported with a pointer to do exactly
   that. All four are safe to re-upload; duplicates are skipped.
-- **A bank or credit card statement (CSV, OFX, QFX) is not an
+- **A bank or credit card statement (CSV, OFX, QFX, QBO) is not an
   Interoperability import.** It goes in from the account itself, under
   **Banking → Bank Accounts → the account → Import file**. The vendors and accounts on the
   statement do not need to exist first: each line comes in as a statement
@@ -448,9 +571,10 @@ Desktop does not export transactions to IIF natively. Two other options:
   1. **Reports → Custom Reports → Transaction Detail**
   2. Set the date range to **All**.
   3. **Filters** tab → *Transaction Type* → **Sales Receipt**.
-  4. Keep the report's **default columns** — the importer needs at
-     least Date, Num, Name, Account, Split, Debit, and Credit (Memo,
-     Item, Qty, and Sales Price are used when present).
+  4. Under **Customize Report → Display**, tick **Debit** and **Credit**
+     (Amount may stay) — the importer needs at least Date, Num, Name,
+     Account, Split, Debit, and Credit (Memo, Item, Qty, and Sales Price
+     are used when present).
   5. **Excel → Create New Worksheet → Create a comma separated values
      (.csv) file → Export** (or Print → Print to: File → Comma delimited
      file).
@@ -467,12 +591,16 @@ Desktop does not export transactions to IIF natively. Two other options:
 
 ### Invoices from a report CSV
 
-The same report, filtered to **Invoice** instead of Sales Receipt:
+The same report, filtered to **Invoice** instead of Sales Receipt. Like
+the other reports in this section, it is for books not brought in by
+Transaction Detail by Account; on top of that report it posts the invoices
+a second time.
 
 1. **Reports → Custom Reports → Transaction Detail**, date range **All**.
 2. **Filters** tab → *Transaction Type* → **Invoice**.
-3. **Customize Report → Display → Columns**: keep the defaults and add
-   **Open Balance** (and **Due Date** if you want due dates). Without
+3. **Customize Report → Display → Columns**: tick **Debit** and **Credit**
+   (Amount may stay) and add **Open Balance** (and **Due Date** if you want
+   due dates). Without
    Open Balance the importer cannot tell a paid invoice from an open one,
    so every invoice comes in open and the import says how many did; upload
    the report again with the column and the invoices here that have

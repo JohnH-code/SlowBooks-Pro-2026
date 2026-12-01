@@ -133,6 +133,12 @@ const scenarios = {
     const said = "couldn't be attached: ";
     return shown.includes(said) ? shown.slice(shown.indexOf(said) + said.length) : shown;
   },
+  // a card charge's Files (#796)
+  async 'cc_charges.js attachment'() {
+    const p = page(['app/static/js/cc_charges.js']);
+    await p.get('CCChargesPage').uploadAttachment(1);
+    return last(p.toasts);
+  },
   async 'journal.js attachment'() {
     const p = page(['app/static/js/journal.js']);
     await p.get('JournalPage').uploadAttachment(1);

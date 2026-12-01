@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — pytest configuration
+# SlowBooks Pro 2026 — pytest configuration
 #
 # One in-memory SQLite database for the whole run, built once; each test
 # runs inside a transaction on it that is rolled back at the end (issue
@@ -163,10 +163,17 @@ def _cached_upgrade(config, revision, sql=False, tag=None, **kw):
     # before its own, a different one per file, and from an empty file each
     # of those was a walk of up to a hundred steps; from the kept file of
     # the nearest earlier revision it is the few steps between.
+    # Never from a kept file below the migration floor (#769): the
+    # migrations refuse to walk up from one. A walk to a target below the
+    # floor comes from nothing, the way a fresh file is built.
+    from app.services.migration_floor import is_below_floor
+
     nearest = None
     for ancestor in script.walk_revisions(base="base", head=targets[0].revision):
         if ancestor.revision == targets[0].revision:
             continue
+        if is_below_floor(ancestor.revision):
+            break
         kept_ancestor = _MIGRATION_CACHE.get((key[0], ancestor.revision))
         if kept_ancestor is not None and kept_ancestor.exists():
             nearest = kept_ancestor
@@ -224,6 +231,14 @@ try:  # noqa: SIM105
     WEASYPRINT_AVAILABLE = True
 except Exception:
     WEASYPRINT_AVAILABLE = False
+    # Never try the import a second time in this process. When the package
+    # is installed but pango is not, a retry re-opens gobject against a glib
+    # that kept the first attempt's state, and the worker segfaults (see
+    # _NATIVE_LOAD_FAILURE in app/services/pdf_service.py). None here makes
+    # every later `import weasyprint` — importorskip, a test's own import,
+    # pdf_service — raise ImportError at once, which skips like any other
+    # missing-library error below.
+    sys.modules["weasyprint"] = None
 
 
 def _is_missing_native_stack(exc: BaseException) -> bool:
@@ -243,13 +258,100 @@ def _is_missing_native_stack(exc: BaseException) -> bool:
     return False
 
 
+# Since 2.32.0 (#807) a route that renders does not raise when the stack is
+# missing: pdf_service makes a PdfEngineMissing and the app answers 503 with
+# its sentence, so the ImportError never reaches the test and the assertion
+# on the status is what fails. The service still makes the PdfEngineMissing
+# on the way, so every one made is counted here, and a test that failed
+# while one was made is the same skip. A test that expects the 503 passes
+# and is left alone.
+_ENGINE_MISSING_SEEN = 0
+
+try:
+    from app.services import pdf_service as _pdf_service
+except Exception:  # pragma: no cover - the suite cannot run without the app
+    _pdf_service = None
+
+if _pdf_service is not None:
+    _pdf_engine_missing_init = _pdf_service.PdfEngineMissing.__init__
+
+    def _counting_engine_missing_init(self, *args, **kwargs):
+        global _ENGINE_MISSING_SEEN
+        _ENGINE_MISSING_SEEN += 1
+        _pdf_engine_missing_init(self, *args, **kwargs)
+
+    _pdf_service.PdfEngineMissing.__init__ = _counting_engine_missing_init
+
+
+# ---- A test that walks the migrations in subprocesses has its own budget ----
+# `python -m alembic` in a subprocess gets none of the migration cache above:
+# each `upgrade head` walks the whole chain on a real file, which takes 25 to
+# 60 s for the test on a Windows runner and has gone past the job's 120 s
+# per-test limit when the runner was busy. Windows has only pytest-timeout's
+# thread method, which ends the whole worker with os._exit: under xdist that
+# reads "worker crashed", says nothing about time, and leaves the alembic
+# child running with the SQLite file open.
+#
+# The rule: such a test runs alembic through the `alembic_cli` fixture and
+# nowhere else. Using the fixture gives the test ALEMBIC_WALK_TEST_BUDGET as
+# its pytest-timeout budget (a marker, which outranks the job's --timeout),
+# and every alembic call in the test draws on one shared
+# ALEMBIC_WALK_SUBPROCESS_BUDGET, which is smaller. So a walk that is too slow
+# ends as subprocess.TimeoutExpired, an ordinary failure with the child
+# killed and its output shown, before the worker's limit is reached; a walk
+# that hangs still fails, at four minutes rather than never.
+import subprocess as _subprocess  # noqa: E402
+import time as _time  # noqa: E402
+
+ALEMBIC_WALK_TEST_BUDGET = 300  # seconds: the test's pytest-timeout budget
+ALEMBIC_WALK_SUBPROCESS_BUDGET = 240  # seconds: every alembic call in one test
+
+
+def pytest_collection_modifyitems(items):  # noqa: F811 (the hook names it)
+    for item in items:
+        if "alembic_cli" not in getattr(item, "fixturenames", ()):
+            continue
+        if item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(ALEMBIC_WALK_TEST_BUDGET))
+
+
+@pytest.fixture
+def alembic_cli():
+    """`run = alembic_cli(db_path)`, then `run("upgrade", "head")`: alembic's
+    command line in a subprocess against that SQLite file, returning the
+    CompletedProcess. All the calls one test makes share one time budget."""
+    root = Path(__file__).resolve().parents[1]
+
+    def for_file(db_path, budget=ALEMBIC_WALK_SUBPROCESS_BUDGET):
+        env = {**os.environ, "DATABASE_URL": f"sqlite:///{db_path}"}
+        deadline = _time.monotonic() + budget
+
+        def run(*args):
+            cmd = [sys.executable, "-m", "alembic", *args]
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise _subprocess.TimeoutExpired(cmd, budget)
+            # on expiry subprocess.run kills the child and waits for it
+            # before raising, so the file is closed when the test fails
+            return _subprocess.run(
+                cmd, cwd=root, env=env, capture_output=True, text=True, timeout=left
+            )
+
+        return run
+
+    return for_file
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
+    seen_before = _ENGINE_MISSING_SEEN
     outcome = yield
     if WEASYPRINT_AVAILABLE:
         return
     exc = outcome.excinfo[1] if getattr(outcome, "excinfo", None) else None
-    if exc is not None and _is_missing_native_stack(exc):
+    if exc is None:
+        return
+    if _is_missing_native_stack(exc) or _ENGINE_MISSING_SEEN > seen_before:
         outcome.force_exception(
             pytest.skip.Exception(
                 "needs WeasyPrint's native stack (pango/cairo/gobject), which "

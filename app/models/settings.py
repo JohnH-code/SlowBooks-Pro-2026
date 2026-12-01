@@ -86,6 +86,14 @@ DEFAULT_SETTINGS = {
     # text a new construction estimate starts with (editable on each one).
     "company_license": "",
     "estimate_terms": "",
+    # How a construction estimate is priced (#774): "line_markup", each line
+    # its cost plus its own markup, or "commercial_bid", lines at cost with
+    # packages, allowances, alternates and four markups under the subtotal.
+    # Commercial bid is the default, so a construction company keeps the bid
+    # sheet it has unless it picks markup per line. The default markup percent
+    # (0 to 1000, blank is 0) prefills a new line in the markup per line form.
+    "estimate_style": "commercial_bid",
+    "estimate_default_markup_pct": "",
     "operator_name": "",
     "operator_email": "",
     # Desktop: "true" signs the company out whenever the app is quit, so the
@@ -162,6 +170,11 @@ DEFAULT_SETTINGS = {
     # How big the logo prints on the forms (John's build): small is the
     # size it always printed, 60 px tall by 200 wide at most.
     "invoice_logo_size": "small",
+    # The company's own logo in SlowBooks Pro (2.32.0): "true" shows the logo
+    # above in the top bar while signed in, on the sign-in screen and beside
+    # the company in the lists of companies (app/services/company_logo.py).
+    # Off by default; an administrator's, offered only once a logo is set.
+    "company_logo_in_app": "false",
     # Report PDF paper size: letter | a4
     "pdf_paper_size": "letter",
     # Pre-printed check stock (#440, from discussion #354). "plain" prints
@@ -178,6 +191,10 @@ DEFAULT_SETTINGS = {
     # vouchers below it, for QuickBooks Desktop's standard voucher stock.
     # The stock and the nudges apply to the face in either position.
     "check_position": "bottom",
+    # Check memo (#800): what a bill payment's check memo carries when
+    # none is typed on the payment: "reference" (the bill's invoice number,
+    # "Invoice 196132"), "memo" (the bill's whole memo, as before) or "none".
+    "check_memo": "reference",
     "check_nudge_x_in": "0",
     "check_nudge_y_in": "0",
     # Blank check stock (#739): "true" prints what pre-printed stock would
@@ -188,12 +205,33 @@ DEFAULT_SETTINGS = {
     # check_micr_amount is "true".
     "check_blank_stock": "false",
     "check_micr_amount": "false",
+    # The dollar sign on the amount in figures (#799): "true" prints the
+    # amount box as "1,234.56", for check stock that prints its own "$"
+    # beside the box. The amount in words, the stubs and the vouchers keep
+    # theirs; plain, pre-printed and blank stock and the test check alike.
+    "check_amount_no_dollar_sign": "false",
+    # Asterisks before the amount in figures (#1239): "true" prints the
+    # amount box as "$**1,234.56" ("**1,234.56" with the sign left off), so
+    # nothing can be written in front of it.
+    "check_amount_asterisk_fill": "false",
     # Per-field check layout (#749): each value on the check face (payee,
     # payee address, date, amount in figures, amount in words, memo) moved,
     # sized and bolded on its own, on top of the nudges, as JSON of what
     # differs from today's face (settings_service._clean_check_field_layout).
     # "" is today's layout, so a company that never sets it sees no change.
     "check_field_layout": "",
+    # Deposit slip stock (#798): "plain" prints SlowBooks' own deposit slip
+    # (#260) on plain paper, as it always has. "preprinted" prints only the
+    # figures — the date, the account, the cash, each check's number and
+    # amount, the checks subtotal and the total — onto the bank's
+    # pre-printed slip, each where deposit_slip_layout puts it (JSON of what
+    # differs from settings_service.DEPOSIT_SLIP_DEFAULTS, "" for none), with
+    # no labels, no MICR line and no routing or account digits. The nudges
+    # shift the whole slip, in inches from -0.5 to +0.5.
+    "deposit_slip_stock": "plain",
+    "deposit_slip_layout": "",
+    "deposit_slip_nudge_x_in": "0",
+    "deposit_slip_nudge_y_in": "0",
     # Opening-balance wizard readiness metadata
     "chart_setup_source": "",
     "chart_setup_ready_at": "",
@@ -242,6 +280,11 @@ DEFAULT_SETTINGS = {
     "simplefin_reversed": "[]",
     "simplefin_accounts_cache": "[]",  # last-seen bridge accounts, for the UI
     "simplefin_last_sync": "",
+    # JSON {simplefin id: ISO time} (#905): each feed's own last sync, so a
+    # feed mapped later gets the first-sync window rather than the overlap
+    # after the others' last sync. "" = not kept yet (a connection from
+    # before 2.32.0): its mapped feeds are seeded from simplefin_last_sync.
+    "simplefin_feed_last_sync": "",
     # Mercury read-only feed; mapping and sync state are managed by its routes.
     "mercury_api_token": "",
     "mercury_webhook_secret": "",
@@ -257,6 +300,13 @@ DEFAULT_SETTINGS = {
     # registers, reports), and a deposit already in it keeps it. The default
     # deposit account above must be on the list, or the list empty.
     "deposit_account_ids": "[]",
+    # Customer deposits and retainers (#1237): a JSON list of liability
+    # account ids (active, not a bank or credit card, not a control account)
+    # that Record Payment offers in Deposit To, in a group of their own, to
+    # apply money held for a customer to its invoices (DR the liability / CR
+    # A/R, no money moves). Only Record Payment offers them; a payment to one
+    # is applied to invoices in full. "[]" = none, the form as before.
+    "customer_deposit_account_ids": "[]",
     # Class tracking (#243): "true" starts every entry form with no class
     # chosen and asks before a transaction is saved without one (it would
     # be reported under Uncategorized); "false" starts the picker on
@@ -310,6 +360,13 @@ DEFAULT_SETTINGS = {
     "payroll_futa_account_id": "",
     "payroll_suta_account_id": "",
     "payroll_other_deductions_account_id": "",
+    # The paid-leave employer share as the agency determined it (#825):
+    # "yes" (ESD / OED determined it applies), "no" (it does not), or
+    # "headcount", the pay run's own count (Washington PFML from 50
+    # employees working in Washington, Paid Leave Oregon from 25), the
+    # behaviour before the setting. services/state_tax/employer_share.py.
+    "payroll_wa_pfml_employer_share": "headcount",
+    "payroll_or_paid_leave_employer_share": "headcount",
     # Memorized transactions and recurring invoices (#605): "true" (the
     # default) enters every due auto-enter schedule when the app opens and
     # once a day while it runs, every missed occurrence in order

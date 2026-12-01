@@ -179,6 +179,7 @@ const DepositsPage = {
             </div>
             ${rows || !otherRows ? payments : ''}
             ${others}
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('deposit', d.id)}
             <div style="margin-top:12px; border-top:1px solid var(--gray-300); padding-top:8px;">
                 <div style="font-weight:700; font-size:12px; margin-bottom:4px;">Attachments</div>
                 <div id="deposit-attachments-list" style="margin-bottom:8px; font-size:11px;">Loading...</div>
@@ -369,6 +370,7 @@ const DepositsPage = {
         if (others.some(l => !l.account_id || !l.amount)) { toast('Each other deposit line needs an account and an amount', 'error'); return; }
 
         if (lineIds.length === 0 && others.length === 0) { toast('Select payments to deposit, or add a line', 'error'); return; }
+        if (typeof ZeroTotal !== 'undefined' && !ZeroTotal.ask('Deposit', ticked + others.reduce((t, l) => t + Number(l.amount || 0), 0))) return;
 
         const bankAcctId = $('#deposit-bank-acct')?.value;
         if (!bankAcctId) { toast('Select a bank account', 'error'); return; }

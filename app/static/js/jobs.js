@@ -31,6 +31,9 @@ const JobsPage = {
     // Pay apps. A job not opened yet opens on Overview.
     _tabByJob: {},
     _period: { start: '', end: '' },
+    // Hide zero balances on the Cost Detail tab (#1052, as #625): kept on the
+    // address (hide_zero=1) and on the Save PDF / Save CSV links.
+    _hideZero: false,
     _tree: null,
     _open: new Set(),        // expanded node keys
     _showLines: new Set(),   // nodes with their line list open
@@ -89,7 +92,7 @@ const JobsPage = {
                 <select id="job-filter-status" aria-label="Status" onchange="JobsPage.setFilter('status', this.value)">
                     <option value="">All statuses</option>${statusOpts}</select>
                 ${ActiveLists.pickerHtml('jobs')}
-                <span style="font-size:11px; color:var(--gray-500);">${Terms.text('Job-to-date figures from posted lines. Click a job to drill down.')}</span>
+                <span style="font-size:11px; color:var(--gray-500);">${Terms.text('Job-to-date figures from posted lines.')} ${hint(Terms.text('Click a job to drill down.'), T('Jobs'))}</span>
             </div>
             <div id="jobs-table">${JobsPage._tableHtml()}</div>`;
     },
@@ -195,6 +198,7 @@ const JobsPage = {
         // figures, with an address that said nothing of it — and a refused
         // range named that period as "kept": round-3 review.)
         JobsPage._period = { start: dates.start_date, end: dates.end_date };
+        JobsPage._hideZero = q.hide_zero === '1' || q.hide_zero === 'true';
         JobsPage._from =(typeof ReportsPage !== 'undefined' && ReportsPage._view(q.from)) ? q.from : null;
         try {
             JobsPage._job = await API.get(`/jobs/${id}`);
@@ -215,6 +219,7 @@ const JobsPage = {
                     <h2 style="margin:2px 0 0 0;">${escapeHtml(job.name)}
                         <span class="badge" style="font-size:11px; vertical-align:middle;">${escapeHtml(JobsPage.STATUS_LABELS[job.status] || job.status)}</span>
                         ${job.is_active ? '' : '<span style="font-size:11px;color:var(--text-danger);">inactive</span>'}
+                        ${job.is_taxable === false ? `<span class="badge" style="font-size:11px; vertical-align:middle;" title="${escapeHtml(JobsPage.certificateTitle(job))}">Sales tax exempt</span>` : ''}
                     </h2>
                 </div>
                 <div>
@@ -232,7 +237,8 @@ const JobsPage = {
                     <button class="btn btn-sm btn-secondary" onclick="JobsPage.clearPeriod()" title="${T('Job')} to date">JTD</button>
                 </span>
             </div>
-            <div id="job-tab-body">${await JobsPage.tabHtml()}</div>`;
+            <div id="job-tab-body">${await JobsPage.tabHtml()}</div>
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('job', job.id)}`;
     },
 
     async setTab(tab) {
@@ -275,6 +281,7 @@ const JobsPage = {
         const qs = new URLSearchParams();
         if (JobsPage._period.start) qs.set('start_date', JobsPage._period.start);
         if (JobsPage._period.end) qs.set('end_date', JobsPage._period.end);
+        if (JobsPage._hideZero) qs.set('hide_zero', '1');
         if (JobsPage._from) qs.set('from', JobsPage._from);
         const q = qs.toString();
         const url = `#/jobs/${JobsPage._job.id}${q ? `?${q}` : ''}`;
@@ -286,6 +293,18 @@ const JobsPage = {
         if (p.start) parts.push(`start_date=${p.start}`);
         if (p.end) parts.push(`end_date=${p.end}`);
         return parts.length ? '?' + parts.join('&') : '';
+    },
+    // the cost tree's query: the period, and Hide zero balances when on
+    _treeQs() {
+        const qs = JobsPage._periodQs();
+        if (!JobsPage._hideZero) return qs;
+        return (qs ? qs + '&' : '?') + 'hide_zero=1';
+    },
+    async setHideZero(on) {
+        JobsPage._hideZero = !!on;
+        JobsPage._tree = null;
+        JobsPage._syncAddress();
+        await JobsPage.setTab(JobsPage._tab);
     },
 
     async tabHtml() {
@@ -308,7 +327,7 @@ const JobsPage = {
     },
 
     async loadTree() {
-        if (!JobsPage._tree) JobsPage._tree = await API.get(`/jobs/${JobsPage._job.id}/cost-tree${JobsPage._periodQs()}`);
+        if (!JobsPage._tree) JobsPage._tree = await API.get(`/jobs/${JobsPage._job.id}/cost-tree${JobsPage._treeQs()}`);
         return JobsPage._tree;
     },
 
@@ -399,7 +418,8 @@ const JobsPage = {
     // ---- Cost Detail: the drill-down tree --------------------------------------
     async costsHtml() {
         const tree = await JobsPage.loadTree();
-        if (!tree.types.length) {
+        // with zero balances hidden the toolbar stays, so the box can be unticked
+        if (!tree.types.length && !tree.hide_zero) {
             return `<div class="empty-state"><p>Nothing budgeted or posted to this job yet.</p>
                 <p style="font-size:12px;color:var(--text-muted)">Tag a bill, expense, time entry or job cost entry to it, or set a budget on the Budget tab.</p></div>`;
         }
@@ -424,7 +444,7 @@ const JobsPage = {
             if (open) {
                 for (const node of ty.codes) body += JobsPage.nodeHtml(node, 1);
                 const un = ty.uncoded;
-                if (un.lines.length || un.figures.actual || un.figures.committed) {
+                if (un.lines.length || un.figures.actual || un.figures.committed || un.figures.act_revenue || un.figures.est_revenue) {
                     const ukey = `uncoded:${ty.cost_type}`;
                     body += JobsPage.rowHtml(ukey, 1, '<em>No cost code</em>', un.figures, JobsPage._showLines.has(ukey), false, 'uncoded', un.lines.length);
                     if (JobsPage._showLines.has(ukey)) body += JobsPage.linesHtml(un.lines, 2);
@@ -447,6 +467,14 @@ const JobsPage = {
                 <td></td><td></td><td></td><td></td><td></td><td class="amount">${JobsPage.money(before)}</td>
                 <td class="amount">${JobsPage.money(-before)}</td><td></td><td></td><td></td></tr>`;
         }
+        // revenue with no cost code and no cost type (#1066): a row of its
+        // own, so the revenue columns foot to the Total row
+        const ur = tree.unassigned_revenue;
+        if (ur && (ur.lines.length || ur.figures.est_revenue || ur.figures.act_revenue)) {
+            const rkey = 'revenue:uncoded';
+            body += JobsPage.rowHtml(rkey, 0, '<em>Revenue with no cost code</em>', ur.figures, JobsPage._showLines.has(rkey), false, 'uncoded', ur.lines.length);
+            if (JobsPage._showLines.has(rkey)) body += JobsPage.linesHtml(ur.lines, 1);
+        }
         const jl = tree.job_level_budget;
         if (jl.original || jl.changes || jl.est_revenue) {
             body += JobsPage.rowHtml('joblevel', 0, '<em>Whole-job budget (not by code)</em>', jl, false, false, 'joblevel');
@@ -465,8 +493,12 @@ const JobsPage = {
             <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:11px;color:var(--text-muted)">
                 <button class="btn btn-sm btn-secondary" onclick="JobsPage.expandAll(true)">Expand all</button>
                 <button class="btn btn-sm btn-secondary" onclick="JobsPage.expandAll(false)">Collapse all</button>
-                <span>Click a type or code to open it; click the line count to see the posted lines; click a line to open its document.</span>
-                <span style="margin-left:auto;display:flex;gap:6px">
+                ${hint('Click a type or code to open it; click the line count to see the posted lines; click a line to open its document.', JobsPage.TAB_LABELS.costs)}
+                <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+                    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text)" title="Leave out a cost code with no budget, no committed cost, no actual cost and no revenue; the totals are the same">
+                        <input type="checkbox" id="job-hide-zero" ${JobsPage._hideZero ? 'checked' : ''} onchange="JobsPage.setHideZero(this.checked)">
+                        Hide zero balances
+                    </label>
                     <button class="btn btn-sm btn-secondary" onclick="JobsPage.saveCostTree('pdf')" title="The tree as shown, for this period">Save PDF</button>
                     <button class="btn btn-sm btn-secondary" onclick="JobsPage.saveCostTree('csv')" title="Every type and cost code, for this period">Save CSV</button>
                 </span>
@@ -475,8 +507,8 @@ const JobsPage = {
             ${JobsPage.revenueSectionsHtml(tree.revenue_sections)}`;
     },
 
-    // A contractor's revenue by section, beside the section's cost: a pay
-    // application's revenue has no cost type, so the tree above is cost only.
+    // A contractor's revenue by section, beside the section's cost, the
+    // billed markups spread over the sections their budget went to.
     revenueSectionsHtml(rows) {
         if (!rows || !rows.length) return '';
         const m = JobsPage.money;
@@ -553,7 +585,7 @@ const JobsPage = {
     // the PDF prints the rows that are open, the CSV every row.
     saveCostTree(kind) {
         const id = JobsPage._job.id;
-        const qs = new URLSearchParams(JobsPage._periodQs().replace(/^\?/, ''));
+        const qs = new URLSearchParams(JobsPage._treeQs().replace(/^\?/, ''));
         let url = `/api/jobs/${id}/cost-tree/csv`;
         if (kind === 'pdf') {
             url = `/api/jobs/${id}/cost-tree/pdf`;
@@ -594,12 +626,40 @@ const JobsPage = {
             API.get('/cost-types'),
             API.get(`/estimates?customer_id=${job.customer_id}`).catch(() => []),
         ]);
-        const byCode = {}; const byType = {}; let whole = null;
+        // One screen line stands for every row on its key: a code's rows
+        // (estimate rows carry the code's cost type), else the type or the
+        // whole job. Change-order rows are the change order's own and stay
+        // out. Shown is the sum the reports use, as the save compares it.
+        const cents = v => Math.round((parseFloat(v) || 0) * 100);
+        const groups = {};
         for (const r of rows) {
-            if (r.cost_code_id) byCode[r.cost_code_id] = r;
-            else if (r.cost_type) byType[r.cost_type] = r;
-            else whole = r;
+            if (r.source === 'change') continue;
+            const k = r.cost_code_id ? `c${r.cost_code_id}` : (r.cost_type ? `t${r.cost_type}` : 'w');
+            (groups[k] = groups[k] || []).push(r);
         }
+        const line = (k) => {
+            let g = groups[k];
+            if (!g) return {};
+            // a manual untyped copy equal to the code's other rows is the old
+            // Save Budget twin (the save folds it away), so it is not shown
+            const isCopy = r => r.source === 'manual' && !r.cost_type;
+            const others = g.filter(r => !isCopy(r));
+            if (k[0] === 'c' && others.length && others.length < g.length) {
+                const sum = (rs, f) => rs.reduce((t, r) => t + cents(r[f]), 0);
+                const [oa, orv] = [sum(others, 'amount'), sum(others, 'revenue_amount')];
+                g = g.filter(r => !(isCopy(r) && cents(r.amount) === oa && cents(r.revenue_amount) === orv));
+            }
+            const total = f => (g.reduce((t, r) => t + cents(r[f]), 0) / 100).toFixed(2);
+            const sources = [...new Set(g.map(r => r.source))];
+            const source = (sources.length > 1 ? 'mixed' : sources[0]) + (g.some(r => r.locked) ? ' · locked' : '');
+            return { amount: total('amount'), revenue_amount: total('revenue_amount'), source };
+        };
+        const byCode = {}; const byType = {};
+        for (const k of Object.keys(groups)) {
+            if (k[0] === 'c') byCode[k.slice(1)] = line(k);
+            else if (k[0] === 't') byType[k.slice(1)] = line(k);
+        }
+        const whole = groups.w ? line('w') : null;
         const codeRows = codes.map(c => {
             const r = byCode[c.id] || {};
             return `<tr data-budget-code="${c.id}">
@@ -625,7 +685,7 @@ const JobsPage = {
                 <span>Seed from an estimate:</span>
                 <select id="budget-estimate"><option value="">Pick an estimate…</option>${estOpts}</select>
                 <button class="btn btn-sm btn-secondary" onclick="JobsPage.seedBudget()">Load estimate lines as budget</button>
-                <span style="color:var(--text-muted);font-size:11px">Cost = qty × unit cost (or the line amount when no cost is entered); revenue = the line amount. Rows you edit here become manual and survive re-seeding.</span>
+                ${hint('Cost = qty × unit cost (or the line amount when no cost is entered); revenue = the line amount. Rows you edit here become manual and survive re-seeding.', 'Load estimate lines as budget')}
             </div>
             <div class="table-container"><table class="data-table" style="font-size:12px">
                 <thead><tr><th scope="col">Cost code</th><th scope="col">Budget cost</th><th scope="col">Est. revenue</th><th scope="col">Source</th></tr></thead>
@@ -815,9 +875,12 @@ const JobsPage = {
             `<option value="${a.id}" ${String(line.revenue_account_id) === String(a.id) ? 'selected' : ''}>${escapeHtml(a.account_number ? a.account_number + ' ' + a.name : a.name)}</option>`)).join('');
         const kindOpts = Object.entries(JobsPage.SOV_KINDS).filter(([k]) => k !== 'change_order').map(([k, v]) =>
             `<option value="${k}" ${(line.kind || 'work') === k ? 'selected' : ''}>${v}</option>`).join('');
-        // An allowance line shows its change-order draw-down (used / remaining).
+        // An allowance line shows its change-order draw-down (used / remaining)
+        // and the job cost actually posted on its cost code beside it.
+        const hasPosted = usage && usage.cost_posted !== null && usage.cost_posted !== undefined;
+        const postedNote = hasPosted ? ` · Cost posted ${formatCurrency(usage.cost_posted)}` : '';
         const allowanceNote = (line.kind === 'allowance' && usage)
-            ? `<div style="font-size:11px;color:var(--text-muted)">Used ${formatCurrency(usage.used)} · ${formatCurrency(usage.remaining)} left${(line.id && usage.remaining > 0) ? ` <button type="button" class="btn btn-sm btn-secondary" data-write onclick="JobsPage.coReturnAllowance(${line.id}, ${usage.remaining})" title="Make a change order that gives the unspent amount back to the owner">Return unspent</button>` : ''}</div>` : '';
+            ? `<div style="font-size:11px;color:var(--text-muted)">Used ${formatCurrency(usage.used)}${postedNote} · ${formatCurrency(usage.remaining)} left${(line.id && usage.remaining > 0) ? ` <button type="button" class="btn btn-sm btn-secondary" data-write onclick="JobsPage.coReturnAllowance(${line.id}, ${usage.remaining}, ${usage.used}, ${hasPosted ? usage.cost_posted : 'null'})" title="Make a change order that gives the unspent amount back to the owner">Return unspent</button>` : ''}</div>` : '';
         return `<tr class="sov-row" data-id="${line.id || ''}">
             <td><input class="sov-item" data-write maxlength="10" value="${escapeHtml(line.item_no || '')}" style="width:46px"></td>
             <td><input class="sov-desc" data-write maxlength="200" value="${escapeHtml(line.description || '')}" style="width:100%">${allowanceNote}</td>
@@ -876,7 +939,9 @@ const JobsPage = {
         // through) starts the new row on it, so its revenue stays on one
         // account; otherwise blank, 4050 Contract Revenue (#731).
         const revenue = (JobsPage._contract || {}).new_line_revenue_account_id || null;
-        body.insertAdjacentHTML('beforeend', JobsPage.sovRowHtml({ revenue_account_id: revenue }, body.children.length, packages, codes));
+        // an exempt job's new line starts untaxed (#864)
+        const exempt = !!JobsPage._job && JobsPage._job.is_taxable === false;
+        body.insertAdjacentHTML('beforeend', JobsPage.sovRowHtml({ revenue_account_id: revenue, is_taxable: exempt ? false : undefined }, body.children.length, packages, codes));
         JobsPage.retotalSov();
     },
 
@@ -1119,8 +1184,7 @@ const JobsPage = {
             `<option value="${c.id}" ${String(co.commitment_id) === String(c.id) ? 'selected' : ''}>${escapeHtml(c.number)} · ${escapeHtml(c.vendor_name || '')}</option>`)).join('');
         const lineRows = (co.lines || []).map((l, i) => JobsPage.coLineRowHtml(l, i)).join('');
         return `<form id="co-form" data-write onsubmit="JobsPage.coSave(event, ${co.id || 'null'})">
-            <h4 style="font-size:12px;text-transform:uppercase;color:var(--text-muted);margin:4px 0 6px 0">${co.id ? `Change order ${escapeHtml(co.number || '')}` : 'New change order'}</h4>
-            ${co.allowance_return ? '<p style="font-size:12px;color:var(--text-muted)">This change order returns an allowance\'s unspent amount to the owner: it takes the amount off the contract with no markup. Change its amount, title or date; funding and markup are fixed.</p>' : ''}
+            <h4 style="font-size:12px;text-transform:uppercase;color:var(--text-muted);margin:4px 0 6px 0">${co.id ? `Change order ${escapeHtml(co.number || '')}` : 'New change order'}${co.allowance_return ? ` ${hint('This change order returns an allowance\'s unspent amount to the owner: it takes the amount off the contract with no markup. Change its amount, title or date; funding and markup are fixed.', co.id ? `Change order ${co.number || ''}` : 'New change order')}` : ''}</h4>
             <div class="form-grid">
                 <div class="form-group"><label>Title</label><input id="co-title" ${d} maxlength="200" value="${escapeHtml(co.title || '')}"></div>
                 <div class="form-group"><label>Kind</label><select id="co-kind" ${d || (co.id ? 'disabled' : '')}>${kindOpts}</select></div>
@@ -1146,7 +1210,8 @@ const JobsPage = {
                 <button type="submit" class="btn btn-primary">${co.id ? 'Save change order' : 'Create change order'}</button>
                 <button type="button" class="btn btn-secondary" onclick="JobsPage.setTab('changeorders')">Cancel</button>
             </div>`}
-        </form>`;
+        </form>
+        ${co.id && typeof activityPanelHtml !== 'undefined' ? activityPanelHtml('change_order', co.id) : ''}`;
     },
 
     coLineRowHtml(line, i) {
@@ -1168,7 +1233,7 @@ const JobsPage = {
             <td><input class="co-l-markup" data-write type="number" step="0.0001" min="-99.9999" max="999.9999" value="${line.markup_pct ?? ''}" style="width:64px;text-align:right" placeholder="dflt" oninput="JobsPage.coRecalc()"></td>
             <td class="amount co-l-amt">0.00</td>
             <td class="amount co-l-sell">0.00</td>
-            <td><button type="button" class="btn btn-sm btn-secondary" data-write onclick="JobsPage.coRemoveLine(this)">✕</button></td>
+            <td><button type="button" class="btn btn-sm btn-secondary" data-write aria-label="Remove line" title="Remove line" onclick="JobsPage.coRemoveLine(this)">✕</button></td>
         </tr>`;
     },
 
@@ -1201,7 +1266,8 @@ const JobsPage = {
         body.insertAdjacentHTML('beforeend', JobsPage.coLineRowHtml({}, body.children.length));
         JobsPage.coRecalc();
     },
-    coRemoveLine(btn) { const tr = btn.closest('tr'); if (tr) tr.remove(); JobsPage.coRecalc(); },
+    // The shared Remove line: names follow, and the keyboard stays on the form.
+    coRemoveLine(btn) { if (!LineOrder.removeLine(btn, () => JobsPage.coRecalc())) JobsPage.coRecalc(); },
 
     coRecalc() {
         const funding = $('#co-funding') ? $('#co-funding').value : 'contract';
@@ -1265,6 +1331,7 @@ const JobsPage = {
     async coSave(e, id) {
         if (e) e.preventDefault();
         const data = JobsPage.coReadForm();
+        if (!ZeroTotal.ask('Change Order', data.lines.reduce((sum, l) => sum + l.quantity * l.unit_cost, 0))) return;
         try {
             if (id) { const { kind, job_id, ...body } = data; await API.put(`/change-orders/${id}`, body); }
             else { await API.post('/change-orders', data); }
@@ -1308,9 +1375,8 @@ const JobsPage = {
             ? `<div style="font-size:11px;color:var(--text-danger)">${escapeHtml(co.number || 'This change order')} is dated ${ageDays} days ago, so it takes effect then unless you choose the day the owner signed.</div>` : '';
         openModal('Approve change order', `<form id="co-approve-form" onsubmit="JobsPage.coApproveSubmit(event, ${id})">
             <p>Approving ${escapeHtml(co.number || 'this change order')} updates the contract, budget and commitment.</p>
-            <div class="form-group"><label for="co-approved-on">Takes effect on</label>
-                <input id="co-approved-on" type="date" required value="${escapeHtml(co.date || iso)}"${co.date ? ` min="${escapeHtml(co.date)}"` : ''}>
-                <div style="font-size:11px;color:var(--text-muted)">The date the owner signed. Reports, WIP and pay applications read the change order from this day. It cannot be before the change order's own date or the contract date.</div>${oldNote}</div>
+            <div class="form-group"><label for="co-approved-on">Takes effect on ${hint("The date the owner signed. Reports, WIP and pay applications read the change order from this day. It cannot be before the change order's own date or the contract date.", 'Takes effect on')}</label>
+                <input id="co-approved-on" type="date" required value="${escapeHtml(co.date || iso)}"${co.date ? ` min="${escapeHtml(co.date)}"` : ''}>${oldNote}</div>
             <div class="form-actions"><button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                 <button type="submit" class="btn btn-primary">Approve</button></div>
         </form>`);
@@ -1334,16 +1400,23 @@ const JobsPage = {
             }
         } catch (err) { toast(err.message, 'error'); }
     },
-    // Make a draft owner change order for the allowance's unspent amount
-    // (the Contract tab's allowance row offers it).
-    coReturnAllowance(sovLineId, remaining) {
+    // Make a draft owner change order returning some or all of the
+    // allowance's unspent amount (the Contract tab's allowance row offers
+    // it). "Used" counts only allowance-funded change orders, so when more
+    // cost has posted on the allowance's code than they record, say so
+    // before the return is made: the full remaining may not be unspent.
+    coReturnAllowance(sovLineId, remaining, used, costPosted) {
         const iso = new Date().toISOString().slice(0, 10);
         const contractDate = ((JobsPage._contract && JobsPage._contract.contract) || {}).contract_date || '';
+        const spentWarning = (costPosted !== null && costPosted !== undefined && costPosted > (used || 0))
+            ? `<p id="co-return-cost-warning" class="report-warning" style="color:var(--text-danger)">${formatCurrency(costPosted)} of cost has posted on this allowance's cost code, but its allowance-funded change orders record only ${formatCurrency(used || 0)} as used. Returning ${formatCurrency(remaining)} may give the owner back money that was spent. Enter only what is really unspent, or record the owner's selections as allowance-funded change orders first.</p>` : '';
         openModal('Return unspent allowance', `<form id="co-return-form" onsubmit="JobsPage.coReturnAllowanceSubmit(event, ${sovLineId})">
-            <p>Return the ${formatCurrency(remaining)} left on this allowance to the owner. This makes a draft change order for minus that amount, with no markup.</p>
-            <div class="form-group"><label for="co-return-date">Change order date</label>
-                <input id="co-return-date" type="date" required value="${iso}"${contractDate ? ` min="${escapeHtml(contractDate)}"` : ''}>
-                <div style="font-size:11px;color:var(--text-muted)">Approving it cannot take effect before this date, so use the day the allowance closed out (for a month-end return, a date in that month). It cannot be before the contract date or in a closed period.</div></div>
+            <p>Return unspent allowance to the owner: up to the ${formatCurrency(remaining)} left on it. This makes a draft change order for minus the amount, with no markup.</p>
+            ${spentWarning}
+            <div class="form-group"><label for="co-return-amount">Amount to return</label>
+                <input id="co-return-amount" type="number" required step="0.01" min="0.01" max="${remaining}" value="${remaining}"></div>
+            <div class="form-group"><label for="co-return-date">Change order date ${hint('Approving it cannot take effect before this date, so use the day the allowance closed out (for a month-end return, a date in that month). It cannot be before the contract date or in a closed period.', 'Change order date')}</label>
+                <input id="co-return-date" type="date" required value="${iso}"${contractDate ? ` min="${escapeHtml(contractDate)}"` : ''}></div>
             <div class="form-actions"><button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                 <button type="submit" class="btn btn-primary">Make change order</button></div>
         </form>`);
@@ -1351,8 +1424,9 @@ const JobsPage = {
     async coReturnAllowanceSubmit(e, sovLineId) {
         if (e) e.preventDefault();
         const date = $('#co-return-date').value;
+        const amount = $('#co-return-amount').value;
         try {
-            await API.post('/change-orders/allowance-return', { allowance_sov_line_id: sovLineId, date });
+            await API.post('/change-orders/allowance-return', { allowance_sov_line_id: sovLineId, date, amount });
             toast('Draft change order made: submit and approve it to take effect');
             closeModal();
             await JobsPage.setTab('changeorders');
@@ -1580,7 +1654,8 @@ const JobsPage = {
                 <button type="button" class="btn btn-danger" data-write data-destructive onclick="JobsPage.paDelete(${a.id}, false)">Delete</button>
                 <button type="button" class="btn btn-secondary" onclick="JobsPage.setTab('payapps')">Cancel</button>
             </div>`}
-        </form>`;
+        </form>
+        ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('pay_application', a.id)}`;
     },
 
     // The grid: one row per SOV line, the totals block mirroring the pay
@@ -1614,7 +1689,7 @@ const JobsPage = {
                 <th scope="col" class="amount">Completed</th><th scope="col" class="amount">%</th>
                 <th scope="col" class="amount">Balance</th><th scope="col" class="amount">Retainage</th>
             </tr></thead>
-            <tbody id="pa-body">${rows}</tbody>
+            <tbody id="pa-body" data-line-names>${rows}</tbody>
         </table></div>
         <div id="pa-totals" style="display:flex;gap:16px;flex-wrap:wrap;margin:10px 0">
             ${JobsPage.paTotalsHtml(totals)}
@@ -1888,7 +1963,7 @@ const JobsPage = {
         </tr>`).join('');
         return `
             ${unposted.length ? `<div style="margin-bottom:8px"><button class="btn btn-sm btn-primary" onclick="JobsPage.postTime([${unposted.map(e => e.id).join(',')}])">Post ${unposted.length} approved entr${unposted.length === 1 ? 'y' : 'ies'} to this job</button>
-                <span style="font-size:11px;color:var(--text-muted)">Labor posts at the employee's loaded cost rate with burden as its own line.</span></div>` : ''}
+                ${hint("Labor posts at the employee's loaded cost rate with burden as its own line.", JobsPage.TAB_LABELS.time)}</div>` : ''}
             <div class="table-container"><table class="data-table" style="font-size:12px">
                 <thead><tr><th scope="col">Date</th><th scope="col">Employee</th><th scope="col">Cost code</th><th scope="col" class="amount">Reg</th><th scope="col" class="amount">OT</th><th scope="col" class="amount">DT</th><th scope="col">Status</th><th scope="col">${T('Job')} cost</th></tr></thead>
                 <tbody>${rows}</tbody></table></div>`;
@@ -1931,6 +2006,7 @@ const JobsPage = {
                         <input name="job_type" maxlength="100" value="${escapeHtml(job.job_type || '')}" placeholder="Remodel, New build, Service…"></div>
                     <div class="form-group"><label>Contract amount</label>
                         <input name="contract_amount" type="number" step="0.01" min="0" value="${job.contract_amount ?? ''}"></div>
+                    ${JobsPage.salesTaxGroupHtml(job)}
                     <div class="form-group"><label>Start date</label>
                         <input name="start_date" type="date" value="${job.start_date || ''}"></div>
                     <div class="form-group"><label>Projected end</label>
@@ -1953,6 +2029,82 @@ const JobsPage = {
                 </div>
             </form>`;
         openModal(id ? `Edit ${T('Job')}` : `New ${T('Job')}`, html);
+    },
+
+    // "Sales tax: charged / exempt" (#864). Exempt needs the job's own
+    // exemption certificate: number, state and kind, the expiry optional.
+    // The certificate lives and dies with the job; a document made exempt
+    // keeps its own copy, so changing it here never changes one already made.
+    // Not the Contract tab's "who pays the tax" setting.
+    CERTIFICATE_KINDS: [
+        ['public_entity', 'Public entity'],
+        ['nonprofit', 'Nonprofit'],
+        ['resale', 'Resale'],
+        ['other', 'Other exemption'],
+    ],
+
+    salesTaxGroupHtml(job) {
+        const exempt = job.is_taxable === false;
+        const kinds = JobsPage.CERTIFICATE_KINDS.map(([k, label]) =>
+            `<option value="${k}" ${job.exempt_certificate_kind === k ? 'selected' : ''}>${label}</option>`).join('');
+        const need = exempt ? 'required' : 'disabled';
+        return `<div class="form-group"><label>Sales tax</label>
+            <select name="is_taxable" onchange="JobsPage.salesTaxPicked(this)" title="Exempt: new estimates, invoices, sales receipts, pay applications and change orders for this job start with every line untaxed. What is already made keeps its tax.">
+                <option value="true" ${exempt ? '' : 'selected'}>Charged</option>
+                <option value="false" ${exempt ? 'selected' : ''}>Exempt</option>
+            </select></div>
+            <fieldset class="job-exempt-certificate form-group" style="grid-column:1/-1; border:1px solid var(--gray-200); padding:8px 10px; ${exempt ? '' : 'display:none;'}">
+                <legend style="font-size:12px;">Exemption certificate ${hint(`Printed under the totals of this ${T('job').toLowerCase()}'s exempt estimates and ${T('invoices').toLowerCase()}. Each document keeps the certificate it was made with.`, 'Exemption certificate')}</legend>
+                <div class="form-grid">
+                    <div class="form-group"><label>Certificate number *</label>
+                        <input name="exempt_certificate_number" maxlength="50" ${need} value="${escapeHtml(job.exempt_certificate_number || '')}"></div>
+                    <div class="form-group"><label>State or jurisdiction *</label>
+                        <input name="exempt_certificate_state" maxlength="20" ${need} value="${escapeHtml(job.exempt_certificate_state || '')}" placeholder="IL"></div>
+                    <div class="form-group"><label>Kind *</label>
+                        <select name="exempt_certificate_kind" ${need}><option value="">Select...</option>${kinds}</select></div>
+                    <div class="form-group"><label>Expires</label>
+                        <input name="exempt_certificate_expires" type="date" ${exempt ? '' : 'disabled'} value="${job.exempt_certificate_expires || ''}"></div>
+                </div>
+            </fieldset>`;
+    },
+
+    // Exempt shows the certificate and requires it; Charged hides it (the
+    // save then clears it).
+    salesTaxPicked(select) {
+        const form = select.form || select.closest('form');
+        const box = form ? form.querySelector('.job-exempt-certificate') : null;
+        if (!box) return;
+        const exempt = select.value === 'false';
+        box.style.display = exempt ? '' : 'none';
+        box.querySelectorAll('input, select').forEach(el => {
+            el.disabled = !exempt;
+            if (el.name !== 'exempt_certificate_expires') el.required = exempt;
+        });
+    },
+
+    // The job header badge's tooltip: the certificate on file.
+    certificateTitle(job) {
+        const kind = (JobsPage.CERTIFICATE_KINDS.find(([k]) => k === job.exempt_certificate_kind) || [null, 'Exemption'])[1];
+        const exp = job.exempt_certificate_expires ? `, expires ${job.exempt_certificate_expires}` : '';
+        return `${kind} certificate ${job.exempt_certificate_number || ''} (${job.exempt_certificate_state || ''})${exp}. New documents for this job start with every line untaxed.`;
+    },
+
+    formTaxable(form) {
+        const tax = form ? form.querySelector('[name="is_taxable"]') : null;
+        return tax ? tax.value !== 'false' : undefined;
+    },
+
+    // The certificate fields for the save body: sent when Exempt, else none
+    // (the server clears a Charged job's certificate).
+    formCertificate(form) {
+        if (JobsPage.formTaxable(form) !== false) return {};
+        const v = n => { const el = form.querySelector(`[name="${n}"]`); return el && el.value.trim() ? el.value.trim() : null; };
+        return {
+            exempt_certificate_number: v('exempt_certificate_number'),
+            exempt_certificate_state: v('exempt_certificate_state'),
+            exempt_certificate_kind: v('exempt_certificate_kind'),
+            exempt_certificate_expires: v('exempt_certificate_expires'),
+        };
     },
 
     // Active customers only — the picker listed inactive ones too — plus the
@@ -1987,6 +2139,8 @@ const JobsPage = {
             site_address: val('site_address'),
             description: val('description'),
             notes: val('notes'),
+            is_taxable: JobsPage.formTaxable(form),
+            ...JobsPage.formCertificate(form),
         };
         if (form.is_active) data.is_active = form.is_active.value === 'true';
         try {

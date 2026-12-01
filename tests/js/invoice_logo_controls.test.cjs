@@ -24,12 +24,17 @@ function fixture(settings = {}) {
         })[character]),
         formatDate: value => value, formatCurrency: value => `$${value}`, statusBadge: value => value,
         todayISO: () => '2026-09-26', classFormGroupHtml: async () => '', jobFormGroupHtml: async () => '',
+        TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
         currencyFormGroupsHtml: () => '', openModal: (title, html) => dialogs.push({ title, html }),
         // The form's currency listener and the view's credit note look
         // elements up (2.18.0); this fake dialog has none.
         $: () => null, $$: () => [],
     };
     vm.createContext(context);
+    // the tortoise helper the forms' teaching text sits behind (#977)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/hint.js'), 'utf8'), context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
     // the line's item picker (#445)
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/item_quick_add.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/payment_terms.js'), 'utf8'), context);

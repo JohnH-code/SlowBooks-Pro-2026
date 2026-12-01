@@ -211,7 +211,7 @@ def account_transactions_csv(data: dict, company: str, words) -> str:
             "Date",
             "Payee",
             "Reference",
-            "Description",
+            "Memo",
             "Source",
             "Debit",
             "Credit",
@@ -873,6 +873,59 @@ def aging_csv(data: dict, company: str, side: str) -> str:
     return out.getvalue()
 
 
+def aging_section(data: dict, side: str, t=None) -> dict:
+    """The A/R or A/P aging as a report PDF section (#808), the columns and
+    figures the screen shows: on A/R, Current before the customer's credits
+    and the credits in a column of their own, so the row still adds up to
+    Total and Total is account 1100; a sub-customer billed with its parent
+    (#638) indented under the parent's row, not added again. ``t`` is the
+    company's terms (a nonprofit's Donor and Pledges Receivable Aging)."""
+    t = t or (lambda words: words)
+    ar = side == "ar"
+    name_key = "customer_name" if ar else "vendor_name"
+    if ar:
+        columns = [t("Customer"), "Current", "1-30", "31-60", "61-90+"]
+        columns += ["Credits", "Total"]
+    else:
+        columns = ["Vendor", "Current", "1-30", "31-60", "61-90+", "Total"]
+
+    def cells(r: dict, name: str) -> list:
+        credit = Decimal(str(r.get("unapplied_credits") or 0)) if ar else Decimal(0)
+        out = [
+            name,
+            _pdf_money(Decimal(str(r.get("current") or 0)) + credit),
+            _pdf_money(r.get("over_30")),
+            _pdf_money(r.get("over_60")),
+            _pdf_money(r.get("over_90")),
+        ]
+        if ar:
+            out.append(_pdf_money(-credit) if credit else "")
+        out.append(_pdf_money(r.get("total")))
+        return out
+
+    rows = []
+    for i in data.get("items", []):
+        rows.append({"cells": cells(i, i.get(name_key) or "")})
+        for sub in i.get("subs") or []:
+            rows.append(
+                {
+                    "cells": cells(sub, sub.get(name_key) or ""),
+                    "style": "detail",
+                    "indent": 1,
+                }
+            )
+    rows.append(
+        {"cells": cells(data.get("totals") or {}, "Total"), "style": "grand-total"}
+    )
+    title = "Accounts Receivable Aging" if ar else "Accounts Payable Aging"
+    return {
+        "title": t(title),
+        "period": f"As of {data['as_of_date']}",
+        "columns": columns,
+        "rows": rows,
+    }
+
+
 # ── Sales by Item / Purchases by Item (#435) ────────────────────────────────
 # Flat one-row-per-item reports. The CSV follows the shared pattern (safe
 # writer for the formula guard, four-line preamble); the PDF reuses the
@@ -897,9 +950,11 @@ def _qty_text(value) -> str:
 
 def sales_by_item_csv(data: dict, company: str) -> str:
     """Item | Type | Quantity | Amount | Avg price | COGS | Gross margin |
-    Margin %, one row per item with a "No item" row last, then a TOTAL row
-    whose Amount ties to the P&L income for the same period (see the route
-    docstring). COGS, margin and margin % are blank for an untracked item."""
+    Margin %, one row per item with a "No item" row last, on the cash basis
+    a row for the payments received and not yet applied (W-194), then a
+    TOTAL row whose Amount ties to the P&L income for the same period (see
+    the route docstring). COGS, margin and margin % are blank for an
+    untracked item."""
     out = io.StringIO()
     w = _SafeWriter(out)
     _preamble(w, company, "Sales by Item", _range(data))
@@ -928,6 +983,20 @@ def sales_by_item_csv(data: dict, company: str) -> str:
                 _Percent(r["margin_pct"]) if r["margin_pct"] is not None else "",
             ]
         )
+    # cash basis: the money not yet applied, outside the items (W-194)
+    if data.get("unapplied_amount") is not None:
+        w.writerow(
+            [
+                data["unapplied_label"],
+                "",
+                "",
+                _money(data["unapplied_amount"]),
+                "",
+                "",
+                "",
+                "",
+            ]
+        )
     w.writerow(
         [
             "TOTAL",
@@ -940,6 +1009,118 @@ def sales_by_item_csv(data: dict, company: str) -> str:
             "",
         ]
     )
+    return out.getvalue()
+
+
+# Income by Customer's count column, on the screen, the PDF and the CSV: a
+# terminology key (a nonprofit reads "Pledges, Invoices & Donations")
+INCOME_BY_CUSTOMER_COUNT = "Invoices & Receipts"
+
+
+def _income_by_customer_columns(data: dict, t) -> list[tuple[str, str]]:
+    """(heading, key) for Income by Customer, the screen's columns: Not
+    income only when the period has some (a security deposit's line)."""
+    # The count is of every sales document in the row: invoices and sales
+    # receipts, on a nonprofit pledges, program-fee invoices and donations.
+    # "Invoices" (a nonprofit's "Pledges") was true of only some of them,
+    # so the heading names them all, in the company's words.
+    cols = [
+        (t("Customer"), "customer_name"),
+        (t(INCOME_BY_CUSTOMER_COUNT), "invoice_count"),
+        ("Sales", "total_sales"),
+    ]
+    if data.get("total_other") or any(
+        i.get("total_other") for i in data.get("items", [])
+    ):
+        cols.append(("Not income", "total_other"))
+    cols += [("Sales Tax", "total_tax"), ("Paid", "total_paid")]
+    # on the cash basis Balance is what is owed now, not part of the row's
+    # sum (W-204): its heading says so
+    cols.append((data.get("balance_heading") or "Balance", "total_balance"))
+    return cols
+
+
+def _terms_text(t, sentence: str) -> str:
+    """A sentence in the company's words (a nonprofit's "pledges" for
+    invoices) when `t` is the company's Terms, else as written."""
+    text = getattr(t, "text", None)
+    return text(sentence) if callable(text) else sentence
+
+
+def income_by_customer_title(t=None) -> str:
+    t = t or (lambda words: words)
+    return t("Income by Customer")
+
+
+def income_by_customer_sections(data: dict, t=None) -> list[dict]:
+    """Income by Customer as a report PDF section (W-197): the columns and
+    figures the screen shows, a row per customer and the TOTAL row, the
+    period saying the basis."""
+    t = t or (lambda words: words)
+    cols = _income_by_customer_columns(data, t)
+    rows = []
+
+    def cells(r: dict, name: str, count) -> list:
+        out = []
+        for _head, key in cols:
+            if key == "customer_name":
+                out.append(name)
+            elif key == "invoice_count":
+                out.append(str(count))
+            else:
+                out.append(_pdf_money(r.get(key) or 0))
+        return out
+
+    for i in data.get("items", []):
+        rows.append(
+            {"cells": cells(i, i.get("customer_name") or "", i["invoice_count"])}
+        )
+    count = sum(i["invoice_count"] for i in data.get("items", []))
+    rows.append({"cells": cells(data, "TOTAL", count), "style": "grand-total"})
+    return [
+        {
+            "title": income_by_customer_title(t),
+            "period": f"{data['start_date']} — {data['end_date']}"
+            + (" (cash basis)" if data.get("basis") == "cash" else ""),
+            "columns": [head for head, _key in cols],
+            "rows": rows,
+            # which sum a row holds on its basis (W-204)
+            "note": _terms_text(t, data.get("row_rule") or ""),
+        }
+    ]
+
+
+def income_by_customer_csv(data: dict, company: str, t=None) -> str:
+    """Income by Customer as the screen shows it (W-197): a row per customer,
+    then a TOTAL row; the period line says the basis."""
+    t = t or (lambda words: words)
+    cols = _income_by_customer_columns(data, t)
+    out = io.StringIO()
+    w = _SafeWriter(out)
+    w.writerow(["Company", company])
+    w.writerow(["Report", income_by_customer_title(t)])
+    w.writerow(["Period", _range(data)])
+    # which sum a row holds on its basis (W-204), as the screen and PDF say
+    if data.get("row_rule"):
+        w.writerow(["Note", _terms_text(t, data["row_rule"])])
+    w.writerow([])
+    w.writerow([head for head, _key in cols])
+
+    def cells(r: dict, name: str, count) -> list:
+        row = []
+        for _head, key in cols:
+            if key == "customer_name":
+                row.append(name)
+            elif key == "invoice_count":
+                row.append(count)
+            else:
+                row.append(_money(r.get(key) or 0))
+        return row
+
+    for i in data.get("items", []):
+        w.writerow(cells(i, i.get("customer_name") or "", i["invoice_count"]))
+    count = sum(i["invoice_count"] for i in data.get("items", []))
+    w.writerow(cells(data, "TOTAL", count))
     return out.getvalue()
 
 
@@ -1008,6 +1189,22 @@ def sales_by_item_sections(data: dict) -> list[dict]:
                 ]
             }
         )
+    # cash basis: the money not yet applied, outside the items (W-194)
+    if data.get("unapplied_amount") is not None:
+        rows.append(
+            {
+                "cells": [
+                    data["unapplied_label"],
+                    "",
+                    "",
+                    _pdf_money(data["unapplied_amount"]),
+                    "",
+                    "",
+                    "",
+                    "",
+                ]
+            }
+        )
     rows.append(
         {
             "cells": [
@@ -1026,7 +1223,8 @@ def sales_by_item_sections(data: dict) -> list[dict]:
     return [
         {
             "title": "Sales by Item",
-            "period": f"{data['start_date']} — {data['end_date']}",
+            "period": f"{data['start_date']} — {data['end_date']}"
+            + (" (cash basis)" if data.get("basis") == "cash" else ""),
             "columns": columns,
             "rows": rows,
         }
@@ -1073,3 +1271,113 @@ def purchases_by_item_sections(data: dict) -> list[dict]:
             "rows": rows,
         }
     ]
+
+
+def sales_tax_csv(data: dict, company: str) -> str:
+    """The Sales Tax report (#806): Date | Type | Number | Customer | Sales |
+    Taxable | Rate | Tax, one row per invoice or credit memo as the screen
+    lists them (a credit memo's figures negative), then the screen's totals,
+    the check against Sales Tax Payable, the Exempt sales by reason (#864)
+    and the Use tax section when the report has one. Rate is the percent
+    (8.25 for 8.25%)."""
+    out = io.StringIO()
+    w = _SafeWriter(out)
+    period = f"{data['start_date']} to {data['end_date']}"
+    if data.get("basis") == "cash":
+        period += " (cash basis)"
+    _preamble(w, company, "Sales Tax Report", period)
+    w.writerow(
+        ["Date", "Type", "Number", "Customer", "Sales", "Taxable", "Rate", "Tax"]
+    )
+
+    def rate(v):
+        # two places at least, up to the four a rate keeps (8.875), as the
+        # screen and the PDF print it
+        if v is None:
+            return ""
+        pct = (Decimal(str(v)) * 100).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+        two = pct.quantize(Decimal("0.01"))
+        return two if two == pct else pct.normalize()
+
+    for i in data["items"]:
+        w.writerow(
+            [
+                i["date"],
+                "Credit memo" if i["type"] == "credit_memo" else "Invoice",
+                i["number"],
+                i["customer_name"],
+                _money(i["subtotal"]),
+                _money(i["taxable"]),
+                rate(i["tax_rate"]),
+                _money(i["tax_amount"]),
+            ]
+        )
+
+    def total(label, amount, sales="", taxable=""):
+        w.writerow(["", "", "", label, sales, taxable, "", _money(amount)])
+
+    total(
+        "Total",
+        data["total_tax"],
+        _money(data["total_sales"]),
+        _money(data["total_taxable"]),
+    )
+    w.writerow(
+        ["", "", "", "Non-taxable sales", _money(data["total_non_taxable"]), "", "", ""]
+    )
+    total("Tax on sales", data["tax_on_sales"])
+    total("Less tax on credit memos", data["tax_credited"])
+    total("Tax collected", data["total_tax"])
+    ledger = data.get("ledger")
+    if ledger:
+        name = " ".join(
+            p for p in (ledger["account_number"], ledger["account_name"]) if p
+        )
+        total(f"{name}: tax posted", ledger["tax_posted"])
+        total("Difference from this report", ledger["difference"])
+        total("Paid this period", ledger["payments"])
+        total(f"Owed at {data['end_date']}", ledger["balance"])
+    exempt = data.get("exempt_sales") or []
+    if exempt:
+        # the untaxed sales by reason, as the state returns ask (#864), in
+        # the Customer and Sales columns as the Non-taxable sales line is
+        w.writerow(["", "", "", "Exempt sales by reason", "", "", "", ""])
+        for e in exempt:
+            w.writerow(["", "", "", e["label"], _money(e["amount"]), "", "", ""])
+        w.writerow(
+            [
+                "",
+                "",
+                "",
+                "Total exempt sales",
+                _money(data["total_non_taxable"]),
+                "",
+                "",
+                "",
+            ]
+        )
+    use = data.get("use_tax")
+    if use:
+        w.writerow([])
+        w.writerow(["Date", "Bill", "Vendor", "Job", "Line", "Rate", "Use tax"])
+        for i in use["items"]:
+            w.writerow(
+                [
+                    i["date"],
+                    (i["bill_number"] or "")
+                    + (" (void)" if i["type"] == "bill_void" else ""),
+                    i["vendor_name"],
+                    i["job_name"],
+                    i["description"],
+                    rate(i["rate"]),
+                    _money(i["amount"]),
+                ]
+            )
+        for label, key in (("Accrued", "accrued"), ("Paid", "paid")):
+            w.writerow(["", "", "", "", label, "", _money(use[key])])
+        w.writerow(
+            ["", "", "", "", f"Owed at {data['end_date']}", "", _money(use["balance"])]
+        )
+    return out.getvalue()

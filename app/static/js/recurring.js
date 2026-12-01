@@ -3,6 +3,18 @@
  * Feature 2: Weekly/monthly/quarterly/yearly templates
  */
 const RecurringPage = {
+    // Every frequency the API takes (recurring_service.FREQUENCIES): the
+    // form offered four of the six, so a daily or twice-a-month schedule
+    // was the API's alone (2.31.14 gate, #813).
+    FREQUENCIES: [
+        ['daily', 'daily'],
+        ['weekly', 'weekly'],
+        ['semimonthly', 'semimonthly (twice a month)'],
+        ['monthly', 'monthly'],
+        ['quarterly', 'quarterly'],
+        ['yearly', 'yearly'],
+    ],
+
     async render() {
         const recs = await API.get('/recurring');
         let html = `
@@ -74,14 +86,14 @@ const RecurringPage = {
         const locked = id ? 'disabled title="A saved schedule keeps its customer and start date"' : '';
 
         openModal(id ? `Edit ${T('Recurring Invoices').replace(/s$/, '')}` : `New ${T('Recurring Invoices').replace(/s$/, '')}`, `
-            <form id="rec-form" onsubmit="RecurringPage.save(event, ${id})">
+            <form id="rec-form" ${id ? `data-exempt-as-of="${escapeHtml(rec.next_due || '')}" data-exempt-job="${escapeHtml(rec.job_id == null ? '' : rec.job_id)}"` : ''} onsubmit="RecurringPage.save(event, ${id})">
                 <div class="form-grid">
                     <div class="form-group"><label>${T('Customer')} *</label>
                         <select name="customer_id" id="rec-customer-select" required ${locked} onchange="RecurringPage.customerSelected(this.value)"><option value="">Select...</option>${custOpts}</select></div>
                     <div class="form-group"><label>Frequency *</label>
                         <select name="frequency">
-                            ${['weekly','monthly','quarterly','yearly'].map(f =>
-                                `<option ${rec.frequency===f?'selected':''}>${f}</option>`).join('')}
+                            ${RecurringPage.FREQUENCIES.map(([f, words]) =>
+                                `<option value="${f}" ${rec.frequency===f?'selected':''}>${words}</option>`).join('')}
                         </select></div>
                     <div class="form-group"><label>Start Date *</label>
                         <input name="start_date" type="date" required ${locked} value="${rec.start_date}"></div>
@@ -151,14 +163,14 @@ const RecurringPage = {
 
     removeLine(idx) {
         const row = $(`[data-recline="${idx}"]`);
-        if (row) row.remove();
-        RecurringPage.recalc();
+        // the shared Remove line: names follow, and the keyboard stays on the form
+        if (!row || !LineOrder.removeLine(row, () => RecurringPage.recalc())) RecurringPage.recalc();
     },
 
     itemSelected(idx) {
         const row = $(`[data-recline="${idx}"]`);
         if (row && ItemQuickAdd.selected(row.querySelector('.line-item'), RecurringPage._items, () => RecurringPage.itemSelected(idx))) return;
-        if (row && SalesLines.fillFromItem(row, RecurringPage._items)) RecurringPage.recalc();
+        if (row && SalesLines.fillFromItem(row, RecurringPage._items, { allowNegative: false })) RecurringPage.recalc();
     },
 
     recalc() {
@@ -203,6 +215,7 @@ const RecurringPage = {
             data.customer_id = parseInt(form.customer_id.value);
             data.start_date = form.start_date.value;
         }
+        if (!ZeroTotal.ask('Recurring ' + T('Invoice'), RecurringPage.recalc().total)) return;
         if (!(await ClassWarn.ok(form))) return;
         try {
             if (id) { await API.put(`/recurring/${id}`, data); toast('Recurring updated'); }

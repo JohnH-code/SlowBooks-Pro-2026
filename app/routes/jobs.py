@@ -14,6 +14,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session, joinedload
 
+from app.services.terminology import said
 from app.models.transactions import LEDGER_BASIS_OPTION, READ_ALL
 from app.database import get_db
 from app.routes._helpers import refuse_unknown_filters, reject_null_updates
@@ -52,6 +53,7 @@ from app.services.contracts import (
     sync_contingency_line,
 )
 from app.services.estimating import estimate_totals
+from app.services.tax_exemption import CERTIFICATE_COLUMNS, settle_job_certificate
 from app.services.accounting import _q
 from app.services.closing_date import check_closing_date
 from app.models.job_costing import JobBudget
@@ -59,6 +61,7 @@ from app.services.job_costing import (
     budget_vs_actual_all_jobs,
     budgets_from_estimate,
     cost_type_map,
+    hide_zero_rows,
     job_cost_tree,
 )
 from app.services.jobs_service import (
@@ -96,7 +99,7 @@ def _check_name_clash(db: Session, customer_id: int, name: str, exclude_id=None)
     if clash and clash.id != exclude_id:
         raise HTTPException(
             status_code=409,
-            detail=f"This customer already has a job named '{clash.name}'",
+            detail=said("This customer already has a job named '{}'", clash.name),
         )
 
 
@@ -211,17 +214,33 @@ def get_job_transactions(
     return job_transactions(db, job_id, start_date, end_date)
 
 
+# Hide zero balances (#1052), the financial reports' choice (#625) on the
+# job's Cost Detail: the same parameter, on the tab's address and on its
+# PDF and CSV links.
+_HIDE_ZERO_Q = Query(
+    default=False,
+    description="Leave out a cost code with no budget, no committed cost, no "
+    "actual cost and no revenue (#1052); the totals are unchanged",
+)
+
+
+def _cost_tree(db: Session, job_id: int, start_date, end_date, hide_zero) -> dict:
+    tree = job_cost_tree(db, job_id, start_date, end_date)
+    return hide_zero_rows(tree) if hide_zero is True else tree
+
+
 @router.get("/{job_id}/cost-tree", dependencies=[Depends(refuse_unknown_filters)])
 def get_job_cost_tree(
     job_id: int,
     start_date: Optional[date] = Query(default=None),
     end_date: Optional[date] = Query(default=None),
+    hide_zero: bool = _HIDE_ZERO_Q,
     db: Session = Depends(get_db),
 ):
     """The drill-down: cost types → cost-code tree → posted lines, every
     level with budget / committed / actual / projected / variance."""
     _get(db, job_id)
-    return job_cost_tree(db, job_id, start_date, end_date)
+    return _cost_tree(db, job_id, start_date, end_date, hide_zero)
 
 
 def _cost_tree_filename(job_id: int, start_date, end_date, ext: str) -> str:
@@ -239,6 +258,7 @@ def get_job_cost_tree_pdf(
         description="The tab's expanded rows, comma-separated (type:<code>, "
         "code:<id>); left out, every row prints",
     ),
+    hide_zero: bool = _HIDE_ZERO_Q,
     db: Session = Depends(get_db),
 ):
     """The Cost Detail tab as a landscape PDF (#691): the same figures as
@@ -247,7 +267,7 @@ def get_job_cost_tree_pdf(
     from app.routes.reports.financial import _pdf_response
 
     job = _get(db, job_id)
-    tree = job_cost_tree(db, job_id, start_date, end_date)
+    tree = _cost_tree(db, job_id, start_date, end_date, hide_zero)
     opened = None if expanded is None else {k for k in expanded.split(",") if k}
     return _pdf_response(
         cost_tree_sections(tree, job.full_name, opened),
@@ -263,6 +283,7 @@ def get_job_cost_tree_csv(
     request: Request,
     start_date: Optional[date] = Query(default=None),
     end_date: Optional[date] = Query(default=None),
+    hide_zero: bool = _HIDE_ZERO_Q,
     db: Session = Depends(get_db),
 ):
     """The Cost Detail tab as a CSV (#691): a row per type and per cost code,
@@ -271,7 +292,7 @@ def get_job_cost_tree_csv(
     from app.routes.reports.financial import _company_name, _csv_download
 
     job = _get(db, job_id)
-    tree = job_cost_tree(db, job_id, start_date, end_date)
+    tree = _cost_tree(db, job_id, start_date, end_date, hide_zero)
     return _csv_download(
         cost_tree_csv(tree, job.full_name, _company_name(db)),
         _cost_tree_filename(job_id, start_date, end_date, "csv"),
@@ -328,39 +349,94 @@ def get_job_budgets(job_id: int, db: Session = Depends(get_db)):
     return [_budget_response(r) for r in rows]
 
 
+def _budget_sum(rows) -> tuple:
+    """(cost, revenue) of a set of budget rows, rounded."""
+    return (
+        _q(sum((Decimal(str(r.amount or 0)) for r in rows), Decimal("0"))),
+        _q(sum((Decimal(str(r.revenue_amount or 0)) for r in rows), Decimal("0"))),
+    )
+
+
+def _fold_twins(rows: list) -> tuple[list, list]:
+    """Split one cost code's rows into (kept, twins). Before this fix a plain
+    Save Budget after "Seed from an estimate" wrote a manual (code, no type)
+    copy of the code's typed estimate rows, so the reports counted the budget
+    twice. A manual untyped row whose cost and revenue equal the sum of the
+    code's other rows is such a copy; the save deletes it and the screen
+    leaves it out."""
+    manual = [r for r in rows if r.source == "manual" and r.cost_type is None]
+    others = [r for r in rows if not (r.source == "manual" and r.cost_type is None)]
+    if not others or not manual:
+        return rows, []
+    total = _budget_sum(others)
+    twins = [r for r in manual if _budget_sum([r]) == total]
+    return [r for r in rows if r not in twins], twins
+
+
 @router.put("/{job_id}/budgets", response_model=list[JobBudgetResponse])
 def save_job_budgets(job_id: int, data: JobBudgetSave, db: Session = Depends(get_db)):
-    """Replace the job's MANUAL budget rows with the given set (estimate-
-    seeded rows are kept unless the same key is supplied, which then takes
-    over as manual). Zero-amount rows are dropped. A row an accepted estimate
-    locked (#551) can't be overwritten — only that row's key is refused, so
-    manual rows on other codes still save after acceptance."""
+    """Save the budget screen. A coded row stands for every row on that cost
+    code (estimate rows carry the code's cost type, #550), a type row or the
+    whole-job row for its own key. A row sent with the amounts already stored
+    changes nothing, also on a locked budget. A changed row replaces what it
+    stands for with one manual row (zero amounts clear it); a changed row
+    over a locked one (#551) or a change order's key (#554) is refused, but
+    a code set back to its estimate rows' sum drops its manual extras.
+    Manual rows not sent are deleted; estimate rows not sent are kept.
+    Change-order rows are never touched."""
     _get(db, job_id)
     types = cost_type_map(db)
     all_rows = db.query(JobBudget).filter(JobBudget.job_id == job_id).all()
     # Change-order rows (source="change", #554) are owned by their change order
     # and keep their own slot under the widened unique key — the manual save
-    # neither maps them nor overwrites them.
-    existing = {
-        (r.cost_code_id, r.cost_type): r for r in all_rows if r.source != "change"
-    }
+    # neither counts them nor overwrites them.
+    own = [r for r in all_rows if r.source != "change"]
     change_keys = {
         (r.cost_code_id, r.cost_type) for r in all_rows if r.source == "change"
     }
-    locked_keys = {k: r for k, r in existing.items() if r.locked}
-    keep: set = set()
+    handled: set = set()  # ids of rows a sent row stood for
     for row in data.rows:
         key = (row.cost_code_id, row.cost_type)
-        # a locked row's key is refused before anything else — it is the
-        # contract budget, moved only by a change order (#551)
-        if key in locked_keys:
-            _locked_budget_409(db, locked_keys[key])
         if row.cost_type and row.cost_type not in types:
             raise HTTPException(
-                status_code=422, detail=f"Unknown cost type '{row.cost_type}'"
+                status_code=422, detail=said("Unknown cost type '{}'", row.cost_type)
             )
         if row.cost_code_id and not db.get(CostCode, row.cost_code_id):
             raise HTTPException(status_code=404, detail="Cost code not found")
+        if row.cost_code_id:
+            group = [r for r in own if r.cost_code_id == row.cost_code_id]
+            group, twins = _fold_twins(group)
+        else:
+            group = [r for r in own if (r.cost_code_id, r.cost_type) == key]
+            twins = []
+        handled.update(r.id for r in group + twins)
+        for twin in twins:
+            db.delete(twin)
+        if _budget_sum(group) == (_q(row.amount), _q(row.revenue_amount)):
+            # sent back as stored (or blank where nothing is stored): nothing
+            # changes; a lone manual row on the same key still takes the
+            # notes sent, as it always did
+            if (
+                len(group) == 1
+                and group[0].source == "manual"
+                and ((group[0].cost_code_id, group[0].cost_type) == key)
+            ):
+                group[0].notes = row.notes
+            continue
+        # set back to the estimate (or locked) rows' own sum: the code's
+        # manual rows are extras, such as the stray row an older save wrote
+        # past the lock, and are dropped so the code reads as its estimate
+        kept = [r for r in group if r.source != "manual"]
+        if kept and len(kept) < len(group):
+            if _budget_sum(kept) == (_q(row.amount), _q(row.revenue_amount)):
+                for r in group:
+                    if r.source == "manual":
+                        db.delete(r)
+                continue
+        # a locked row is the contract budget, moved only by a change order
+        locked = next((r for r in group if r.locked), None)
+        if locked is not None:
+            _locked_budget_409(db, locked)
         if key in change_keys:
             raise HTTPException(
                 status_code=409,
@@ -369,17 +445,27 @@ def save_job_budgets(job_id: int, data: JobBudgetSave, db: Session = Depends(get
                     "message": "That budget line is owned by a change order; edit it there.",
                 },
             )
+        cur = next(
+            (
+                r
+                for r in group
+                if r.source == "manual" and (r.cost_code_id, r.cost_type) == key
+            ),
+            None,
+        )
+        for r in group:
+            if r is not cur:
+                db.delete(r)
         if row.amount == 0 and row.revenue_amount == 0:
+            if cur is not None:
+                db.delete(cur)
             continue
-        keep.add(key)
-        cur = existing.get(key)
-        if cur:
+        if cur is not None:
             cur.amount, cur.revenue_amount, cur.notes = (
                 row.amount,
                 row.revenue_amount,
                 row.notes,
             )
-            cur.source = "manual"
         else:
             db.add(
                 JobBudget(
@@ -392,8 +478,8 @@ def save_job_budgets(job_id: int, data: JobBudgetSave, db: Session = Depends(get
                     source="manual",
                 )
             )
-    for key, cur in existing.items():
-        if key not in keep and cur.source == "manual":
+    for cur in own:
+        if cur.id not in handled and cur.source == "manual":
             db.delete(cur)
     db.commit()
     return get_job_budgets(job_id, db)
@@ -706,11 +792,11 @@ def save_sov(job_id: int, data: SovSave, db: Session = Depends(get_db)):
     )
 
 
-def _sov_mapping(line, row, shared=None) -> dict:
+def _sov_mapping(line, row, shared=None, job_taxable=True) -> dict:
     """A saved line's revenue account and taxable flag: what the request
     sent, else what the existing line `row` had, else for a new line the
     account `shared` every line on the schedule credits, else no account
-    (4050 at posting); and taxed."""
+    (4050 at posting); and taxed, unless the job is exempt (#864)."""
     sent = line.model_fields_set
     if "revenue_account_id" in sent:
         revenue = line.revenue_account_id
@@ -719,7 +805,7 @@ def _sov_mapping(line, row, shared=None) -> dict:
     if "is_taxable" in sent and line.is_taxable is not None:
         taxable = line.is_taxable
     else:
-        taxable = bool(row.is_taxable) if row is not None else True
+        taxable = bool(row.is_taxable) if row is not None else job_taxable
     return {"revenue_account_id": revenue, "is_taxable": taxable}
 
 
@@ -731,7 +817,8 @@ def _save_sov_replace(db: Session, job: Job, lines, kept, shared=None) -> None:
             SovLine.job_id == job.id, SovLine.kind != "change_order"
         )
     }
-    mapping = [_sov_mapping(line, old.get(line.id), shared) for line in lines]
+    taxed = job.is_taxable is not False
+    mapping = [_sov_mapping(line, old.get(line.id), shared, taxed) for line in lines]
     db.query(SovLine).filter(
         SovLine.job_id == job.id, SovLine.kind != "change_order"
     ).delete()
@@ -821,7 +908,7 @@ def _save_sov_with_billings(
                     cost_code_id=line.cost_code_id,
                     kind=line.kind,
                     scheduled_value=line.scheduled_value,
-                    **_sov_mapping(line, None, shared),
+                    **_sov_mapping(line, None, shared, job.is_taxable is not False),
                 )
             )
     for line_id, row in existing.items():
@@ -1018,7 +1105,11 @@ def create_job(data: JobCreate, db: Session = Depends(get_db)):
     if not db.get(Customer, data.customer_id):
         raise HTTPException(status_code=404, detail="Customer not found")
     _check_name_clash(db, data.customer_id, data.name)
-    job = Job(**data.model_dump())
+    values = data.model_dump()
+    # Charged unless it says exempt; exempt needs its certificate (#864)
+    values["is_taxable"] = values.get("is_taxable") is not False
+    settle_job_certificate(values)
+    job = Job(**values)
     _stamp_closed_on(job, None)
     db.add(job)
     db.commit()
@@ -1045,6 +1136,10 @@ def update_job(job_id: int, data: JobUpdate, db: Session = Depends(get_db)):
             changes["contract_amount"] = _q(changes["contract_amount"])
         _refuse_sum_change(db, job, changes["contract_amount"])
     _follow_original(job, changes)
+    # Exempt needs its certificate; back to charged clears it (#864). A
+    # document made exempt kept its own copy, so none of them changes.
+    if "is_taxable" in changes or any(col in changes for col in CERTIFICATE_COLUMNS):
+        settle_job_certificate(changes, job)
     was = job.status
     for key, value in changes.items():
         setattr(job, key, value)

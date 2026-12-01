@@ -41,6 +41,8 @@ const ctx = {
   todayISO: () => '2026-09-26',
   statusBadge: (s) => s,
   T: (s) => s,
+  // the files a new document holds before its first save (#881): not this probe's
+  PendingFiles: { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} },
   Terms: { text: (s) => s, isNonprofit: () => false, isConstruction: () => false },
   App: { settings: { home_currency: 'USD' }, navigate() {} },
   toast() {},
@@ -53,7 +55,7 @@ const ctx = {
   CostCodes: { load: async () => {}, headHtml: () => '', cellHtml: () => '<td></td>' },
   CostTypes: { load: async () => {}, any: () => false, optionsHtml: () => '', headHtml: () => '', cellHtml: () => '', fromRow: () => null },
   TradePackages: { load: async () => {}, any: () => false, optionsHtml: () => '', headHtml: () => '', cellHtml: () => '', fromRow: () => null, name: () => '' },
-  TaxExempt: { enforce() {} },
+  TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
   ScanHelper: { scanRowHtml: () => '', wire() {} },
   $: (sel) => els[sel] || null,
   $$: (sel) => els[sel] || [],
@@ -66,6 +68,8 @@ const ctx = {
   },
 };
 vm.createContext(ctx);
+// the tortoise helper the forms' teaching text sits behind (#977)
+vm.runInContext(fs.readFileSync('app/static/js/hint.js', 'utf8'), ctx);
 const pages = {
   'item_quick_add.js': ['ItemQuickAdd'],  // every line's item picker (#445)
   'account_quick_add.js': ['AccountQuickAdd'],  // a purchase line's Account (#485)

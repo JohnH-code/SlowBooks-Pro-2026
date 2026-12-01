@@ -22,6 +22,7 @@ from app.schemas.journal import (
     JournalEntryCreate,
     JournalEntryResponse,
     JournalEntryUpdate,
+    JournalListResponse,
 )
 from app.services.accounting import (
     _q,
@@ -40,6 +41,7 @@ from app.services.bank_posting import (
 )
 from app.services.bank_register import date_text
 from app.services.closing_date import check_closing_date
+from app.services import pending_attachments
 from app.services.job_costing import line_cost_type
 from app.services.safe_errors import safe_message
 from app.services.entry_text import header_text
@@ -209,12 +211,20 @@ def _line_dims_offered(db: Session) -> dict:
 
 
 def _journal_lines(
-    db: Session, data, edit: bool = False, basis: str = BASIS_BOTH
+    db: Session,
+    data,
+    edit: bool = False,
+    basis: str = BASIS_BOTH,
+    kept_accounts: frozenset = frozenset(),
 ) -> list[dict]:
     """The posted lines from the form's fields, the same for a new entry
     and an edit: a zero line dropped, an account checked to exist, each
     line's own description, job, class, cost code, billable flag and
-    (nonprofit) function carried through."""
+    (nonprofit) function carried through. A line on Accounts Receivable or
+    Accounts Payable is refused (#897) unless its account is one of
+    `kept_accounts`, those an edited entry's lines were already saved on."""
+    from app.services.journal_controls import refuse_control_line
+
     # On an edit, a null class or cost code for a dimension the form has no
     # picker for is not a choice the client made: the line keeps what it
     # has (replace_journal_lines' carry-over), so a business company's memo
@@ -225,7 +235,7 @@ def _journal_lines(
         else set()
     )
     lines = []
-    for line in data.lines:
+    for line_no, line in enumerate(data.lines, 1):
         if line.debit == 0 and line.credit == 0:
             continue
         acct = db.query(Account).filter(Account.id == line.account_id).first()
@@ -233,6 +243,7 @@ def _journal_lines(
             raise HTTPException(
                 status_code=404, detail=f"Account {line.account_id} not found"
             )
+        refuse_control_line(db, acct, line_no, kept=kept_accounts)
         row = {
             "account_id": line.account_id,
             "debit": Decimal(str(line.debit)),
@@ -278,7 +289,13 @@ def _role(request: Optional[Request]) -> str:
     return current_role(request) if request is not None else "admin"
 
 
-@router.get("", response_model=list[JournalEntryResponse])
+# A page of the list (#817): 100 entries unless asked, never more than 500,
+# so a book of hundreds of thousands of lines opens in a moment.
+LIST_PAGE = 100
+LIST_PAGE_MAX = 500
+
+
+@router.get("", response_model=JournalListResponse)
 def list_journal_entries(
     source_type: str = None,
     adjusting: Optional[bool] = Query(
@@ -297,9 +314,25 @@ def list_journal_entries(
         description="date: by entry date, newest first; entered: by the "
         "time the entry was entered, newest first (#687)",
     ),
+    skip: int = Query(default=0, ge=0, description="entries before the page (#817)"),
+    limit: int = Query(
+        default=LIST_PAGE,
+        ge=1,
+        le=LIST_PAGE_MAX,
+        description="entries on the page, at most 500 (#817)",
+    ),
     db: Session = Depends(get_db),
     request: Request = None,
 ):
+    """A page of the journal, newest first, with how many entries the filter
+    holds in all (#817). With neither `start_date` nor `end_date` the list is
+    the current fiscal year's, as the page opens; naming either end widens it
+    (one end alone is open on the other side, as before)."""
+    default_range = start_date is None and end_date is None
+    if default_range:
+        from app.services.fiscal_year import fiscal_year_bounds
+
+        start_date, end_date = fiscal_year_bounds(db, date_type.today())
     q = db.query(Transaction)
     if start_date is not None:
         q = q.filter(Transaction.date >= start_date)
@@ -325,9 +358,14 @@ def list_journal_entries(
         # opening balances) are journal entries too, and list here (2.23.2,
         # NEW-118); their Type names the source. So do the Opening Balances
         # page's.
+        # An adjustment of several items (#801) lists too: it is one entry
+        # for the lot, and the Journal Entries page is where it is read.
+        # It is not one of _journal_sources, so it is not voided or
+        # reclassified as a journal of its own.
         q = q.filter(
             or_(
                 Transaction.source_type.in_(_journal_sources()),
+                Transaction.source_type == "inventory_adjustment",
                 (Transaction.source_type == "qbo_ledger")
                 & Transaction.id.in_(report_journals),
             )
@@ -336,15 +374,19 @@ def list_journal_entries(
         # newest entered first; the id breaks a tie inside one second
         q = q.order_by(Transaction.created_at.desc(), Transaction.id.desc())
     else:
-        q = q.order_by(Transaction.date.desc())
-    entries = q.all()
+        # the id keeps entries of one day in one order from page to page
+        q = q.order_by(Transaction.date.desc(), Transaction.id.desc())
+    total = q.order_by(None).count()
+    entries = q.offset(skip).limit(limit).all()
     accounts = {a.id: a for a in db.query(Account).all()}
     from app.services.qbo_documents import REVERSALS
 
+    # the reversals that stand against this page's entries, not the book's
     voided = {
         source_id
         for (source_id,) in db.query(Transaction.source_id).filter(
-            Transaction.source_type.in_(REVERSALS), Transaction.source_id.isnot(None)
+            Transaction.source_type.in_(REVERSALS),
+            Transaction.source_id.in_([txn.id for txn in entries]),
         )
     }
     jobs = _job_names(db)
@@ -376,7 +418,15 @@ def list_journal_entries(
                 editable=_je_editable(txn, txn.id in voided, role),
             )
         )
-    return results
+    return JournalListResponse(
+        entries=results,
+        total=total,
+        skip=skip,
+        limit=limit,
+        start_date=start_date,
+        end_date=end_date,
+        default_range=default_range,
+    )
 
 
 @router.get("/{entry_id}", response_model=JournalEntryResponse)
@@ -451,6 +501,9 @@ def create_manual_journal_entry(
     from app.services.accountants_copy import check_entry_date
 
     check_entry_date(db, data.date)
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached with the entry below
+    pending = pending_attachments.take(db, data.pending_attachments)
     # An accountant's entries are adjustments unless the box is cleared;
     # everyone else's are ordinary unless it is ticked (#341).
     is_adjusting = (
@@ -477,6 +530,8 @@ def create_manual_journal_entry(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    db.flush()
+    pending_attachments.bind(db, pending, "journal_entry", txn.id)
 
     db.commit()
     db.refresh(txn)
@@ -550,8 +605,13 @@ def update_journal_entry(
     # before the route (#340). Its GET and the register say editable is
     # false for the accountant, so no Edit is offered in the first place.
     old_lines = all_lines(db, txn.id)
+    # a line already saved on A/R or A/P keeps it through the edit (#897)
     lines = _journal_lines(
-        db, data, edit=True, basis=data.basis or _basis_of(old_lines)
+        db,
+        data,
+        edit=True,
+        basis=data.basis or _basis_of(old_lines),
+        kept_accounts=frozenset(ln.account_id for ln in old_lines),
     )
     if len(lines) < 2:
         raise HTTPException(status_code=400, detail="At least 2 lines required")
@@ -644,7 +704,8 @@ def update_journal_entry(
 def assert_voidable_kind(txn: Transaction) -> None:
     """Refuse, with the journal's Void's own answer, an entry that is not
     the journal's to reverse by what it is: a reversal, a pay run's payroll
-    entry, an item's opening stock and, last, a document's posting
+    entry, an item's opening stock, an inventory adjustment's entry (one
+    item or several) and, last, a document's posting
     (_DOCUMENTS_WITH_A_VOID, #661), in the order the route always asked."""
     if txn.source_type and txn.source_type.endswith("_void"):
         raise HTTPException(status_code=400, detail="Cannot void a reversal entry")
@@ -675,6 +736,28 @@ def assert_voidable_kind(txn: Transaction) -> None:
             detail="An item's opening stock can't be voided here; correct it "
             "with an inventory adjustment on the item.",
         )
+    if txn.source_type == "inventory_adjustment":
+        # A reversal would take the value off the books while the movements,
+        # counts and average costs stayed (#801), as with opening stock.
+        raise HTTPException(
+            status_code=400,
+            detail=f"This is inventory adjustment #{txn.source_id}'s entry. It "
+            "can't be voided here, since the counts it moved would stay; "
+            "correct them with another inventory adjustment.",
+        )
+    if txn.source_type == "adjustment":
+        # A one-item adjustment's entry (POST /api/items/{id}/adjust, and its
+        # residue entry, both under the item's id): a reversal here would
+        # leave the item's count and movement where they are, so count and
+        # ledger would disagree (#880), as with the multi-item one above.
+        raise HTTPException(
+            status_code=400,
+            detail=f"This is {_adjusted_item_named(txn)}'s inventory adjustment "
+            "entry. It can't be voided here, since the count it moved would "
+            "stay; post a reversing adjustment on the Items page instead "
+            "(Adjust Inventory: Remove or Add the same quantity), which keeps "
+            "the count, the movement and the ledger together.",
+        )
     if (txn.source_type or "") in _DOCUMENTS_WITH_A_VOID:
         # A document's posting is voided with the document, whose own void
         # does the whole job. Most write the reversal under the document's
@@ -688,6 +771,19 @@ def assert_voidable_kind(txn: Transaction) -> None:
         # ("invoice 1001"); any other reference is what was typed in Ref #,
         # a check number as often as not, so it is said as one (2.31.2 gate)
         ref = (txn.reference or "").strip()
+        # a bill's and a bill payment's postings carry no number: the
+        # document's own is said, so the refusal names which one (#813)
+        named = _document_named(txn)
+        if named:
+            # "bill V-5501's posting", as an invoice's is said; a payment
+            # by its check, "the posting of the bill payment by check 2201"
+            head = named.startswith("bill ") and f"{named}'s posting"
+            raise HTTPException(
+                status_code=400,
+                detail=f"This is {head or 'the posting of ' + named}, not a "
+                f"journal entry of its own. Void {named} itself; that reverses "
+                "this posting with it.",
+            )
         if ref and (txn.source_type or "") in ("invoice", "invoice_edit"):
             what = which = f"{label} {ref}"
             said = ""
@@ -700,6 +796,41 @@ def assert_voidable_kind(txn: Transaction) -> None:
             detail=f"This is {what}'s posting{said}, not a journal entry of its "
             f"own. Void {which} itself; that reverses this posting with it.",
         )
+
+
+def _adjusted_item_named(txn: Transaction) -> str:
+    """ "the item Widget" for a one-item adjustment's entry (its source_id is
+    the item's), else "an item" when the item is not found."""
+    from sqlalchemy.orm import object_session
+
+    from app.models.items import Item
+
+    db = object_session(txn)
+    item = db.get(Item, txn.source_id) if db is not None and txn.source_id else None
+    name = (item.name or "").strip() if item else ""
+    return f"the item {name}" if name else "an item"
+
+
+def _document_named(txn: Transaction) -> str | None:
+    """ "bill V-5501" or "the bill payment by check 2201" for a bill's or a
+    bill payment's posting whose document has a number, else None."""
+    from sqlalchemy.orm import object_session
+
+    from app.models.bills import Bill, BillPayment
+
+    source = txn.source_type or ""
+    db = object_session(txn)
+    if db is None or not txn.source_id:
+        return None
+    if source in ("bill", "bill_edit"):
+        bill = db.get(Bill, txn.source_id)
+        number = (bill.bill_number or "").strip() if bill else ""
+        return f"bill {number}" if number else None
+    if source == "bill_payment":
+        bp = db.get(BillPayment, txn.source_id)
+        number = (bp.check_number or "").strip() if bp else ""
+        return f"the bill payment by check {number}" if number else None
+    return None
 
 
 def assert_not_voided(db: Session, txn: Transaction) -> None:

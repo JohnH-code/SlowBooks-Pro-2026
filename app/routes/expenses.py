@@ -20,6 +20,7 @@ from app.services.accounting import create_journal_entry, reversing_lines
 from app.services.job_costing import line_cost_type
 from app.services.bank_posting import assert_not_reconciled, release_statement_links
 from app.services.check_numbers import refuse_duplicate
+from app.services import pending_attachments
 from app.services.closing_date import check_closing_date
 from app.services.purchase_posting import _line_label, refuse_control_account
 
@@ -519,6 +520,9 @@ def post_expense(
     check_closing_date(db, data.date)
     if existing is not None:
         check_closing_date(db, existing.date)
+    # files attached on the form before this save (#796): checked before
+    # anything is written, attached with the expense below
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     specs = _line_specs(data)
     itc_account, tax_total = _gst_hst(db, data, specs)
@@ -670,6 +674,7 @@ def post_expense(
         if data.payee_address is not None:
             existing.payee_address = _address_text(data.payee_address)
         db.flush()
+        pending_attachments.bind(db, pending, "expense", existing.id)
         return existing
 
     txn = create_journal_entry(
@@ -690,6 +695,7 @@ def post_expense(
     txn.memo = memo
     txn.payee_address = _address_text(data.payee_address)
     db.flush()
+    pending_attachments.bind(db, pending, "expense", txn.id)
     return txn
 
 

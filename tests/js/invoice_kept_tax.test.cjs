@@ -41,11 +41,13 @@ function fixture(invoice) {
         formatCurrency: value => `$${Number(value || 0).toFixed(2)}`,
         todayISO: () => '2026-09-26', classFormGroupHtml: async () => '', jobFormGroupHtml: async () => '',
         currencyFormGroupsHtml: () => '', openModal: (title, html) => dialogs.push({ title, html }),
-        TaxExempt: { enforce() {} },
+        TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
         document: { getElementById: id => form.cells[id] || null },
         $, $$: selector => selector === '#inv-lines tr' ? form.rows : [],
     };
     vm.createContext(context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
     // the line's item picker (#445)
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/item_quick_add.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/payment_terms.js'), 'utf8'), context);

@@ -181,6 +181,17 @@ receipt is what gets acknowledged.
   (whether a donor can deduct it depends on their own return: from tax year
   2026 non-itemizers may deduct some cash gifts and itemizers face a floor);
   non-cash gifts described without amounts; the IRS sentence at the foot.
+  A gift is money that came in: a donation receipt counts at what has been
+  paid on it (nothing, once its payment is voided), in the year it was
+  paid, and a foreign-currency gift is stated in dollars at its own rate.
+  The fair value of what the donor received back comes off the money in
+  the order it was paid: a receipt paid across two years has it deducted
+  once, in full, between the two statements. A gift is dated the day its
+  money came in, on the statement and on the acknowledgment letter alike,
+  not the day the receipt was written; when the money came in on more
+  than one day the IRS sentence says how much came in when. The receipt's
+  window offers the acknowledgment only once money has been received on
+  it: a credit applied to a receipt is not money received.
 - **The ministry's own words** — Settings → Sales documents → Giving Statement (nonprofit mode)
   keeps the ministry's own message and footer on the statement. The **Opening
   messages** are saved the same way as Invoice Messages (a short list, one the
@@ -234,12 +245,16 @@ the PDF and in the CSV (`?compare=prior_year` on the API).
 a "Saved to …" notice with a *Show in folder* button. Filenames carry the
 period, so two runs never overwrite each other. Saved report *definitions*
 (the "Add to Saved Reports…" button) are a different thing: they are listed under
-Saved Reports at the top of the Report Center, as a collapsible list.
+Saved Reports on the Report Center, below the starred reports, as a collapsible list.
 
 ## Driving nonprofit mode from the API
 
 Everything above is an API call, so a bring-your-own-AI agent with a scoped
-token can do the month-end and year-end work unattended, in this order:
+token can do the month-end and year-end work unattended. Claude and other
+agents that speak the Model Context Protocol reach the API through
+[SlowBooks Switchboard](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/blob/main/docs/GUIDE.md)
+(`sbplive`, [download](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/releases)),
+whose `find_operations` and `call_operation` tools reach these paths under the token's role. The order:
 
 1. `GET /openapi.json` — every nonprofit path is described.
 2. `PUT /api/settings {"company_type": "nonprofit"}` then

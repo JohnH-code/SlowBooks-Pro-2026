@@ -438,7 +438,14 @@ def _open(browser, client, served=None):
 def _visit(page, handled, route):
     """The page at `route`, rendered, with whatever it fills in afterwards.
     App.navigate is what the address change runs; awaiting it directly means
-    the page is in, rather than guessing how long that takes."""
+    the page is in, rather than guessing how long that takes.
+
+    The app draws its own first page once its settings are read (App.init),
+    which can be after the page has loaded. Started after this one, that
+    move draws last and closes a dialog the test has opened since; so this
+    waits until it has started (App._navSeq counts the moves), and awaiting
+    this move then waits out the first page too (the last move wins)."""
+    page.wait_for_function("() => window.App && App._navSeq > 0")
     page.evaluate("async (h) => { await App.navigate(h); }", route)
     settle(page, handled)
 
@@ -470,6 +477,25 @@ def _theme(page, theme):
                    .forEach(a => a.finish())""")
 
 
+def _toggle_to(page, handled, theme):
+    """The theme switched on a page already drawn, as the toolbar's toggle
+    switches it: App.toggleTheme sets the attribute and sends
+    slowbooks:themechange, and a page that draws for its theme repaints on
+    it (the dashboard's aging bar picks ink or white for each slice's figure
+    in the theme it is drawn in, NEW-60). Setting the attribute alone left a
+    figure drawn for one theme to be measured in the other (#814): the page
+    opens on the dashboard, and a visit to the route it is already on draws
+    nothing again."""
+    page.evaluate(
+        """(t) => { const now = document.documentElement.getAttribute('data-theme')
+                                || 'light';
+                    if (now !== t) App.toggleTheme(); }""",
+        theme,
+    )
+    _theme(page, theme)
+    settle(page, handled)
+
+
 def test_the_gate_pages_and_the_splash_meet_aa_in_both_themes(browser, company):
     """The gate's sequence: its six pages, and the dashboard, in dark and
     then light, with the splash still up behind them as the gate leaves it;
@@ -478,13 +504,13 @@ def test_the_gate_pages_and_the_splash_meet_aa_in_both_themes(browser, company):
     try:
         pages = {}
         for theme in ("dark", "light"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             for route in GATE_ROUTES + ("#/",):
                 _visit(page, handled, route)
                 pages[(theme, route)] = page.evaluate(SWEEP)
         splash = {}
         for theme in ("light", "dark"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             page.evaluate(
                 """() => { document.getElementById('splash').classList.remove('hidden');
                            const t = document.getElementById('splash-terms');
@@ -536,20 +562,20 @@ def test_every_page_and_notice_meets_aa_in_both_themes(browser, company, books):
         for route in routes:
             _visit(page, handled, route)
             for theme in ("dark", "light"):
-                _theme(page, theme)
+                _toggle_to(page, handled, theme)
                 pages[(theme, route)] = page.evaluate(PAGE_SWEEP)
         # the global search's dropdown
         page.fill("#global-search", "an")
         page.wait_for_selector("#search-results .search-item")
         for theme in ("dark", "light"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             pages[(theme, "search")] = page.evaluate(
                 sweep_of("document.getElementById('search-results')")
             )
         page.fill("#global-search", "")
         notices = {}
         for theme in ("light", "dark"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             page.evaluate("""() => { toast('Invoice saved', 'success');
                            toast('Could not save the invoice', 'error');
                            toast('Opening the report', 'info'); }""")
@@ -586,3 +612,84 @@ def test_every_page_and_notice_meets_aa_in_both_themes(browser, company, books):
     assert [len(items) for items in notices.values()] == [3, 3]
 
     assert (below_threshold(pages), below_threshold(notices)) == ([], [])
+
+
+# Every list's rows under the pointer (W-227): "Failed" in Recent sends was
+# #cc3333 on the hover blue, 4.46:1. A row is hovered by the mouse, as a
+# person does it, and only that row is swept.
+HOVERED_ROW_SWEEP = sweep_of("document.querySelector('tbody tr:hover')", cap=400)
+HOVER_ROUTES = (
+    "#/settings",
+    "#/invoices",
+    "#/estimates",
+    "#/customers",
+    "#/vendors",
+    "#/bills",
+    "#/purchase-orders",
+    "#/items",
+    "#/accounts",
+    "#/payments",
+    "#/jobs",
+)
+
+
+def test_a_hovered_rows_text_meets_aa_in_both_themes(browser, company, db_session):
+    """The first rows of every list on the pages above, and each failed send
+    in Recent sends, each under the pointer, in both themes."""
+    from app.models.email_log import EmailLog
+
+    for stored in (
+        "[data] 554 5.7.1 Message rejected as spam",
+        "[recipients] who@example.test: 550 5.1.1 User unknown",
+    ):
+        db_session.add(
+            EmailLog(
+                entity_type="invoice",
+                entity_id=0,
+                recipient="who@example.test",
+                subject="Invoice",
+                status="failed",
+                error_message=stored,
+            )
+        )
+    db_session.commit()
+    page, handled = _open(browser, company)
+    swept = {}
+    try:
+        # the splash is up over the page until it is dismissed
+        page.evaluate("() => document.getElementById('splash').classList.add('hidden')")
+        for route in HOVER_ROUTES:
+            _visit(page, handled, route)
+            if route == "#/settings":
+                page.wait_for_selector("#email-log-rows tbody tr", state="attached")
+                # its group open, as Settings → Email → Recent sends opens it
+                page.evaluate(
+                    "() => SettingsPage.showSetting("
+                    "document.getElementById('settings-email-recent-sends'))"
+                )
+                settle(page, handled)
+                rows = page.locator("#email-log-rows tbody tr")
+            else:
+                rows = page.locator("#page-content tbody tr")
+            count = min(rows.count(), 4)
+            for theme in ("dark", "light"):
+                _toggle_to(page, handled, theme)
+                for i in range(count):
+                    row = rows.nth(i)
+                    if not row.is_visible():
+                        continue
+                    row.scroll_into_view_if_needed()
+                    row.hover()
+                    items = page.evaluate(
+                        "(s) => document.querySelector('tbody tr:hover') ? eval(s) : []",
+                        HOVERED_ROW_SWEEP,
+                    )
+                    swept[(theme, f"{route} row {i + 1}")] = items
+            page.mouse.move(0, 0)
+    finally:
+        page.close()
+    texts = {it["text"] for items in swept.values() for it in items}
+    assert "Failed" in texts, sorted(texts)[:40]
+    # the sweep reads an element's text to its first full stop
+    assert any(t.startswith("The mail server refused the message") for t in texts)
+    assert below_threshold(swept) == []

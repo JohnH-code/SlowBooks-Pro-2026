@@ -22,8 +22,7 @@ const ExpensesPage = {
             </div>`;
 
         if (expenses.length === 0) {
-            html += `<div class="empty-state"><p>No expenses recorded yet</p>
-                <p style="font-size:12px; color:var(--gray-600);">Enter a receipt you've already paid — by card, cash, or check. Scan it to fill the form.</p></div>`;
+            html += `<div class="empty-state"><p>No expenses recorded yet ${hint("Enter a receipt you've already paid — by card, cash, or check. Scan it to fill the form.", 'Expenses')}</p></div>`;
         } else {
             html += `<div class="table-container"><table>
                 <thead><tr><th scope="col">Date</th><th scope="col">Payee</th><th scope="col">Expense Account</th><th scope="col">Paid From</th><th scope="col">Reference</th>
@@ -56,10 +55,22 @@ const ExpensesPage = {
         return n > 1 ? `Split (${n} accounts)` : escapeHtml(x.expense_account_name || '');
     },
 
-    // Accounts money can leave from: the chart's bank and credit-card
-    // accounts (bank_kind), nothing else.
-    paidFromAccounts(accounts) {
-        return accounts.filter(a => a.bank_kind);
+    // Accounts money can leave from: the chart's active bank and credit-card
+    // accounts (bank_kind), nothing else; an inactive one stays off the
+    // list (#1005) unless it is the account an expense being edited was paid
+    // from (`keepId`), shown and marked so the record still reads.
+    paidFromAccounts(accounts, keepId) {
+        return accounts.filter(a => a.bank_kind && (a.is_active !== false || String(a.id) === String(keepId)));
+    },
+
+    // Where a new expense opens (#1005): the default deposit account from
+    // Settings when it is set and active, else the first active checking
+    // account, else the first account on the list.
+    startPaidFrom(paidFrom, settings) {
+        const d = (typeof DepositAccounts !== 'undefined') ? DepositAccounts.startId(paidFrom, settings) : '';
+        return paidFrom.find(a => String(a.id) === d)
+            || paidFrom.find(a => /checking/i.test(a.name || ''))
+            || paidFrom[0];
     },
 
     // Back to the list the form or the void came from: Credit Card Charges
@@ -108,6 +119,7 @@ const ExpensesPage = {
         const checking = opts.card
             ? (paidFrom.find(a => a.bank_kind === 'credit_card' && a.account_number === '2100') || paidFrom.find(a => a.bank_kind === 'credit_card') || paidFrom[0])
             : (paidFrom.find(a => a.account_number === '1000') || paidFrom.find(a => /checking/i.test(a.name || '')) || paidFrom[0]);
+        if (typeof PendingFiles !== 'undefined') PendingFiles.reset();  // files attached before the first save (#796)
 
         openModal('Enter Expense', `
             <form id="expense-form" data-skip-to="#expense-lines" data-skip-text="Skip to the lines" onsubmit="ExpensesPage.save(event)">
@@ -139,11 +151,12 @@ const ExpensesPage = {
                     <div class="total-row grand-total"><span class="label">Amount Paid</span><span class="value" id="expense-paid-total">$0.00</span></div>
                     <div class="total-row"><span class="label">Left to assign</span><span class="value" id="expense-left">$0.00</span></div>
                 </div>
+                ${PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="ScanHelper.discard(); closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Expense</button>
                 </div>
-            </form>`, { wide: true });
+            </form>`, { wide: true, onClose: () => PendingFiles.discard() });
         const pf = document.querySelector('#expense-form [name="paid_from_account_id"]');
         if (pf && checking) pf.value = checking.id;
         // Names cheques were written to that are not vendors (employees, the
@@ -162,7 +175,7 @@ const ExpensesPage = {
     async replace(id) {
         const x = await API.get(`/expenses/${id}`);
         if (x.status === 'void') { toast('This expense is void; there is nothing to change.', 'error'); return; }
-        await ExpensesPage.showForm();
+        await ExpensesPage.showForm(x.paid_from_account_id);  // its own account stays on the list even if inactive (#1005)
         const form = $('#expense-form');
         if (!form) return;
         Replace.set(form, 'date', x.date);
@@ -298,7 +311,10 @@ const ExpensesPage = {
     },
 
     removeLine(btn) {
-        if (ExpensesPage.rows().length > 1) btn.closest('tr').remove();
+        // the shared Remove line: names follow, and the keyboard stays on the
+        // form. The last line goes like any other; a save with none is asked
+        // about.
+        if (LineOrder.removeLine(btn, () => ExpensesPage.recalc())) return;
         ExpensesPage.recalc();
     },
 
@@ -326,7 +342,6 @@ const ExpensesPage = {
         const leftEl = $('#expense-left');
         leftEl.textContent = formatCurrency(left);
         leftEl.style.color = left === 0 ? '' : 'var(--text-danger)';
-        document.querySelectorAll('#expense-lines .line-remove').forEach(b => { b.disabled = rows.length < 2; });
         return left;
     },
 
@@ -432,6 +447,7 @@ const ExpensesPage = {
                     ? { tax_amount: parseFloat(row.dataset.tax || '0') || 0 } : {}),
             });
         });
+        if (!ZeroTotal.ask('Expense', lines.reduce((sum, l) => sum + l.amount, 0))) return;
         if (missing) {
             toast(`Choose an account for line ${missing.n}: where should it be recorded?`, 'error');
             missing.sel.focus();
@@ -474,6 +490,7 @@ const ExpensesPage = {
                 memo: form.memo.value || null,
                 class_id: classIdFromForm(form),
                 job_id: jobIdFromForm(form),
+                pending_attachments: PendingFiles.ids(),
             };
             // Write Cheques' Address box: kept with this cheque (John's build)
             const addrBox = document.getElementById('qb-address');
@@ -491,6 +508,7 @@ const ExpensesPage = {
                     : API.post('/expenses' + (typeof Replace === 'undefined' ? '' : Replace.suffix(form)), body, q ? { query: q } : undefined)), form.reference);
             if (!result) return;
             ExpensesPage._qbSaved = result;  // write_cheques.js: print when saved
+            if (typeof PendingFiles !== 'undefined') PendingFiles.saved();
             await ScanHelper.attachAfterSave('expense', result.id);
             if (typeof AttachFile !== 'undefined') await AttachFile.flush('expense', result.id);  // John's build: Attach File
             if (editId) toastPosted('Cheque saved');
@@ -537,6 +555,7 @@ const ExpensesPage = {
                     <button class="btn btn-sm btn-secondary" onclick="ExpensesPage.uploadAttachment(${x.id})">Attach</button>
                 </div>
             </div>
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('expense', x.id)}
             <div class="form-actions">
                 ${isVoid || typeof ExpensesPage.edit !== 'function' ? '' : `<button type="button" class="btn btn-primary" data-write onclick="ExpensesPage.edit(${x.id})">Edit</button>`}
                 ${x.printable ? `<button type="button" class="btn btn-secondary" onclick="window.open('/api/checks/print?transaction_id=${x.id}','_blank')">Print Check</button>` : ''}

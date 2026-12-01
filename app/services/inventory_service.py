@@ -47,6 +47,11 @@ from app.services.accounting import _q, create_journal_entry, quantize_to
 
 logger = logging.getLogger(__name__)
 
+# The phrase every residue entry carries in its description (#647, #1022):
+# the pool's own revaluation posted under a document's source, which Books
+# Check's void row leaves out of that document's postings.
+RESIDUE_MARK = " - Inventory set to quantity x average cost: "
+
 COST_Q = Decimal("0.0001")
 # The memo of a reversal piece that matched no sale posting (a legacy or
 # hand-made ledger): it names nothing, and must not count as pre-release
@@ -123,7 +128,11 @@ def _sale_entry_accounts(db: Session, movement: InventoryMovement) -> tuple:
 
 
 def _pool_after(
-    old_qty: Decimal, old_avg: Decimal, quantity: Decimal, unit_cost: Decimal
+    old_qty: Decimal,
+    old_avg: Decimal,
+    quantity: Decimal,
+    unit_cost: Decimal,
+    sale_ahead: bool = False,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """What a movement leaves of an item's pool: (quantity, average cost,
     residue).
@@ -178,6 +187,15 @@ def _pool_after(
         new_avg = quantize_to(max(value_left, Decimal("0")) / new_qty, COST_Q)
         if value_left < 0:
             residue = value_left
+    elif sale_ahead and quantity < 0 and new_qty < 0 and old_qty <= 0 and old_avg == 0:
+        # a sale ahead of its receipt with nothing in the pool to carry it
+        # (#1008): the oversold units are costed at a figure of their own
+        # (the latest purchase cost, else the item's cost), and the hole
+        # carries it as its average, weighted with any units already sold
+        # ahead at zero, so the ledger's Inventory and quantity x average
+        # stay one figure and the receipt that fills the hole posts only
+        # the distance from it (W-60).
+        new_avg = quantize_to((abs(quantity) * unit_cost) / abs(new_qty), COST_Q)
     else:
         new_avg = old_avg
         if quantity < 0 and new_qty < 0:
@@ -196,6 +214,7 @@ def _append_movement(
     transaction_id: Optional[int] = None,
     memo: Optional[str] = None,
     reverses_movement_id: Optional[int] = None,
+    sale_ahead: bool = False,
 ) -> InventoryMovement:
     """Write one movement row and update the denormalized Item cache.
 
@@ -207,7 +226,9 @@ def _append_movement(
     # never this row's.
     old_qty = Decimal(str(item.quantity_on_hand or 0))
     old_avg = Decimal(str(item.avg_cost or 0))
-    new_qty, new_avg, _residue = _pool_after(old_qty, old_avg, quantity, unit_cost)
+    new_qty, new_avg, _residue = _pool_after(
+        old_qty, old_avg, quantity, unit_cost, sale_ahead=sale_ahead
+    )
 
     item.quantity_on_hand = new_qty
     item.avg_cost = new_avg
@@ -386,6 +407,28 @@ def record_opening_quantity(
     )
 
 
+def provisional_sale_cost(db: Session, item: Item) -> Decimal:
+    """The cost a sale is carried at when the pool holds nothing to cost it
+    (#1008): the latest cost stock came in at (a purchase, a customer return
+    or an opening quantity with a cost), else the item's own cost field,
+    else zero. A sale ahead of the bill used to post cost of goods at $0 and
+    leave it for the receipt to make up."""
+    last = (
+        db.query(InventoryMovement.unit_cost)
+        .filter(
+            InventoryMovement.item_id == item.id,
+            InventoryMovement.quantity > 0,
+            InventoryMovement.unit_cost > 0,
+        )
+        .order_by(InventoryMovement.id.desc())
+        .first()
+    )
+    if last and last[0]:
+        return quantize_to(Decimal(str(last[0])), COST_Q)
+    cost = Decimal(str(item.cost or 0))
+    return quantize_to(cost, COST_Q) if cost > 0 else Decimal("0")
+
+
 def record_sale(
     db: Session,
     item: Item,
@@ -415,6 +458,11 @@ def record_sale(
         return None
 
     unit_cost = Decimal(str(item.avg_cost or 0))
+    sale_ahead = False
+    if unit_cost <= 0 and Decimal(str(item.quantity_on_hand or 0)) <= 0:
+        # nothing in the pool to cost the sale: a figure of its own (#1008)
+        unit_cost = provisional_sale_cost(db, item)
+        sale_ahead = unit_cost > 0
     cogs_amount = _q(quantity * unit_cost)
 
     txn_id = None
@@ -458,6 +506,7 @@ def record_sale(
         source_id=source_id,
         transaction_id=txn_id,
         memo=memo,
+        sale_ahead=sale_ahead,
     )
 
 
@@ -571,6 +620,121 @@ def record_adjustment(
         memo=memo,
         entry_memo="Inventory adjustment",
     )
+
+
+# The source an adjustment of several items posts under (#801): its entry
+# and its movements carry the InventoryAdjustment's id. A one-item
+# adjustment keeps "adjustment" and the item's id, as it always has.
+MULTI_ADJUSTMENT_SOURCE = "inventory_adjustment"
+
+
+def adjustment_offset_account_id(db: Session) -> Optional[int]:
+    """Where an adjustment's other side posts: #5900 Inventory Adjustments,
+    else the chart's first COGS account (record_adjustment's rule)."""
+    adj_acc = db.query(Account).filter(Account.account_number == "5900").first()
+    return adj_acc.id if adj_acc else get_cogs_account_id(db)
+
+
+def record_inventory_adjustment(
+    db: Session,
+    adjustment,
+    lines: list,
+) -> list:
+    """Post an adjustment of several items (#801): one journal entry for
+    the lot and one ADJUSTMENT movement per line, all under
+    (MULTI_ADJUSTMENT_SOURCE, adjustment.id), dated adjustment.date.
+
+    `lines` are (item, quantity_delta, unit_cost or None, memo), checked
+    by the caller: every item tracked, on one line only, every delta
+    non-zero. Each line is record_adjustment's posting: quantity x cost
+    (the average when no cost is given) on the item's inventory account
+    against the adjustment account (#5900, else COGS), and what the pool
+    cannot carry of a cost of its own (_pool_after's residue: a count up
+    into a count below zero, a count down that empties the shelf) on the
+    item's cost of goods account. All of it is lines of the one entry, so
+    the adjustment is one entry on the Journal Entries page and foots. A
+    line at no cost posts no lines; an adjustment whose every line is at no
+    cost posts no entry, as a one-item adjustment at no cost posts none.
+    The caller commits; a refusal from create_journal_entry (a closed
+    period) leaves nothing posted. Returns the movements, in line order."""
+    offset_id = adjustment_offset_account_id(db)
+    entry_lines = []
+    resolved = []
+    for item, quantity_delta, unit_cost, memo in lines:
+        quantity_delta = Decimal(str(quantity_delta))
+        if unit_cost is None:
+            unit_cost = Decimal(str(item.avg_cost or 0))
+        else:
+            unit_cost = Decimal(str(unit_cost))
+        resolved.append((item, quantity_delta, unit_cost, memo))
+        amount = _q(abs(quantity_delta) * unit_cost)
+        asset_id = get_inventory_asset_account_id(db, item)
+        if amount > 0 and asset_id and offset_id:
+            inventory_side = {
+                "account_id": asset_id,
+                "description": f"Inventory adj: {item.name}",
+            }
+            if quantity_delta > 0:
+                entry_lines += [
+                    {**inventory_side, "debit": amount, "credit": Decimal("0")},
+                    {
+                        "account_id": offset_id,
+                        "debit": Decimal("0"),
+                        "credit": amount,
+                        "description": f"Inventory adjustment gain: {item.name}",
+                    },
+                ]
+            else:
+                entry_lines += [
+                    {
+                        "account_id": offset_id,
+                        "debit": amount,
+                        "credit": Decimal("0"),
+                        "description": f"Inventory adjustment loss: {item.name}",
+                    },
+                    {**inventory_side, "debit": Decimal("0"), "credit": amount},
+                ]
+        # each item is on one line, so its pool is the item's own as it
+        # stands; the residue goes in this entry rather than one of its own
+        _qty, _avg, residue = _pool_after(
+            Decimal(str(item.quantity_on_hand or 0)),
+            Decimal(str(item.avg_cost or 0)),
+            quantity_delta,
+            unit_cost,
+        )
+        entry_lines += _residue_lines(
+            db, item, residue, MULTI_ADJUSTMENT_SOURCE, adjustment.id
+        )
+
+    txn_id = None
+    if entry_lines:
+        count = len(resolved)
+        what = adjustment.memo or (f"{count} item" + ("" if count == 1 else "s"))
+        txn = create_journal_entry(
+            db,
+            adjustment.date,
+            f"Inventory adjustment #{adjustment.id} — {what}",
+            entry_lines,
+            source_type=MULTI_ADJUSTMENT_SOURCE,
+            source_id=adjustment.id,
+        )
+        txn_id = txn.id
+    adjustment.transaction_id = txn_id
+
+    return [
+        _append_movement(
+            db,
+            item,
+            MovementType.ADJUSTMENT,
+            quantity=quantity_delta,
+            unit_cost=unit_cost,
+            source_type=MULTI_ADJUSTMENT_SOURCE,
+            source_id=adjustment.id,
+            transaction_id=txn_id,
+            memo=memo,
+        )
+        for item, quantity_delta, unit_cost, memo in resolved
+    ]
 
 
 def _returned_against(db: Session, sale_ids: list) -> dict:
@@ -936,31 +1100,17 @@ def receipts_left(db: Session, source_type: str, source_id: int) -> list:
     return out
 
 
-def _post_residue(
-    db: Session,
-    item: Item,
-    residue: Decimal,
-    source_type: str,
-    source_id: int,
-    txn_date,
-    memo: Optional[str],
-) -> Optional[int]:
-    """Post what a movement at a cost of its own left between the ledger's
-    Inventory and quantity x average (_pool_after's residue, #647), under the
-    caller's source: Dr Cost of Goods Sold / Cr Inventory for value left
-    with no stock to carry it (a take-out that empties the shelf, stock into
-    a count below zero that cost more than the units sold ahead were costed
-    at), Dr Inventory / Cr Cost of Goods Sold for the reverse (a take-out
-    worth more than the stock held, stock into the hole that cost less). The
-    entry is "{memo} - Inventory set to quantity x average cost: {item}",
-    so a drill-down says why it is there. The cost side is the item's
-    COGS account (its own, else the chart's) and the asset side the item's
-    inventory account, where a sale of the item would post today. Returns
-    the entry's id, or None when there is nothing to post or no account to
-    post it to (logged, as reverse_sale logs a piece it cannot place)."""
+def _residue_lines(
+    db: Session, item: Item, residue: Decimal, source_type: str, source_id
+) -> list:
+    """The two lines that post a residue (_post_residue's, #647): Dr Cost of
+    Goods Sold / Cr Inventory when it is positive, the reverse when it is
+    negative, on the item's COGS and inventory accounts. Empty when there is
+    nothing to post or no account to post it to (logged). An adjustment of
+    several items (#801) puts these lines in its one entry."""
     amount = _q(residue)
     if amount == 0:
-        return None
+        return []
     asset_id = get_inventory_asset_account_id(db, item)
     cogs_id = get_cogs_account_id(db, item)
     if not (asset_id and cogs_id):
@@ -972,7 +1122,7 @@ def _post_residue(
             item.id,
             amount,
         )
-        return None
+        return []
     if amount > 0:
         lines = [
             {
@@ -1003,13 +1153,40 @@ def _post_residue(
                 "description": f"COGS: {item.name}",
             },
         ]
+    return lines
+
+
+def _post_residue(
+    db: Session,
+    item: Item,
+    residue: Decimal,
+    source_type: str,
+    source_id: int,
+    txn_date,
+    memo: Optional[str],
+) -> Optional[int]:
+    """Post what a movement at a cost of its own left between the ledger's
+    Inventory and quantity x average (_pool_after's residue, #647), under the
+    caller's source: Dr Cost of Goods Sold / Cr Inventory for value left
+    with no stock to carry it (a take-out that empties the shelf, stock into
+    a count below zero that cost more than the units sold ahead were costed
+    at), Dr Inventory / Cr Cost of Goods Sold for the reverse (a take-out
+    worth more than the stock held, stock into the hole that cost less). The
+    entry is "{memo} - Inventory set to quantity x average cost: {item}",
+    so a drill-down says why it is there. The cost side is the item's
+    COGS account (its own, else the chart's) and the asset side the item's
+    inventory account, where a sale of the item would post today. Returns
+    the entry's id, or None when there is nothing to post or no account to
+    post it to (logged, as reverse_sale logs a piece it cannot place)."""
+    lines = _residue_lines(db, item, residue, source_type, source_id)
+    if not lines:
+        return None
     from datetime import date as _date
 
     txn = create_journal_entry(
         db,
         txn_date or _date.today(),
-        f"{memo or 'Inventory'} - Inventory set to quantity x average cost: "
-        f"{item.name}",
+        f"{memo or 'Inventory'}{RESIDUE_MARK}{item.name}",
         lines,
         source_type=source_type,
         source_id=source_id,
@@ -1121,8 +1298,54 @@ def current_valuation(db: Session) -> dict:
             str(it.reorder_point)
         ):
             low_stock += 1
+    total_value = _q(total_value)
+    ledger = inventory_ledger_balance(db, items)
     return {
-        "total_value": float(_q(total_value)),
+        "total_value": float(total_value),
         "item_count": item_count,
         "low_stock_count": low_stock,
+        "ledger_balance": float(ledger) if ledger is not None else None,
+        "ledger_note": ledger_difference_note(ledger, total_value),
     }
+
+
+def inventory_ledger_balance(db: Session, items) -> Optional[Decimal]:
+    """The ledger's Inventory balance (#821): what 1300 Inventory and every
+    tracked item's own asset account hold, debits less credits. None for a
+    chart with neither."""
+    ids = {get_inventory_asset_account_id(db, it) for it in items}
+    inv = db.query(Account).filter(Account.account_number == "1300").first()
+    if inv is not None:
+        ids.add(inv.id)
+    ids.discard(None)
+    if not ids:
+        return None
+    debit, credit = (
+        db.query(
+            func.coalesce(func.sum(TransactionLine.debit), 0),
+            func.coalesce(func.sum(TransactionLine.credit), 0),
+        )
+        .filter(TransactionLine.account_id.in_(ids))
+        .one()
+    )
+    return _q(Decimal(str(debit)) - Decimal(str(credit)))
+
+
+def ledger_difference_note(ledger: Optional[Decimal], valuation) -> Optional[str]:
+    """The line under the valuation's totals when the ledger's Inventory
+    balance is not what the items are worth (#821): a purchase line saved on
+    Inventory before 2.31.14, or a hand journal entry to it, moves the
+    ledger and no item. None when they agree."""
+    if ledger is None:
+        return None
+    valuation = _q(valuation)
+    if ledger == valuation:
+        return None
+    return (
+        f"The ledger's Inventory balance is {_money(ledger)}, the valuation "
+        f"{_money(valuation)}; the difference is on postings that moved no item"
+    )
+
+
+def _money(amount: Decimal) -> str:
+    return f"-${-amount:,.2f}" if amount < 0 else f"${amount:,.2f}"

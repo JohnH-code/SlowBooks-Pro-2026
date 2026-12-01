@@ -34,7 +34,7 @@ function page({ jobs = JOBS, entries = [], entry = null, accountant = false, row
             get: async url => {
                 if (url === '/jobs') return jobs;
                 if (url === '/accounts') return [{ id: 1, name: 'Cash' }];
-                if (url.startsWith('/journal?') || url === '/journal') return entries;
+                if (url.startsWith('/journal?') || url === '/journal') return { entries, total: entries.length, skip: 0, limit: 100, default_range: true };
                 return entry;
             },
             put: put || (async (url, body) => { calls.put.push({ url, body }); return {}; }),
@@ -44,6 +44,7 @@ function page({ jobs = JOBS, entries = [], entry = null, accountant = false, row
         location: { hash: '#/journal' },
         T: word => word,
         Terms: { text: word => word },
+        hint: (text) => `<span class="hint-pop" hidden>${text}</span>`,
         escapeHtml: value => String(value ?? '').replace(/[&<>"']/g, character => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
         })[character]),
@@ -56,6 +57,7 @@ function page({ jobs = JOBS, entries = [], entry = null, accountant = false, row
         classIdFromForm: () => null,
         jobIdFromForm: () => null,
         TxnWarn: { ok: async () => true },
+        ZeroTotal: { ask: () => ({}) },
         ClassWarn: { ok: async () => true },
         toast: (...args) => calls.toast.push(args),
         toastPosted: () => {},
@@ -70,6 +72,8 @@ function page({ jobs = JOBS, entries = [], entry = null, accountant = false, row
         document: { querySelector: () => null },
     };
     vm.createContext(context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/journal.js'), 'utf8') + '\nthis.JournalPage = JournalPage;', context);
     return { JournalPage: context.JournalPage, calls };
 }

@@ -320,6 +320,8 @@ def test_browser_back_from_an_open_report_closes_it(browser, company, books):
         page.wait_for_function(f"!({MODAL_SHOWN})()")
         # the Report Center, usable: a card opens its report
         assert page.locator("#page-content .card-grid .card").count() > 5
+        # P&L by Class is under the folded All reports (#794, #936)
+        page.click('#all-reports-toggle[aria-expanded="false"]')
         page.get_by_text("P&L by Class", exact=True).click(timeout=5000)
         page.wait_for_selector("#report-content table")
         assert page.evaluate(TITLE) == "P&L by Class"
@@ -386,6 +388,8 @@ def test_a_three_deep_chain_goes_back_twice_through_history_and_keeps_the_preset
     # losing the preset, and Back from there landed on the class P&L.
     page, handled = _open_at(browser, company, "#/reports")
     try:
+        # under the folded All reports (#794, #936)
+        page.click('#all-reports-toggle[aria-expanded="false"]')
         page.get_by_text("P&L by Class", exact=True).click()
         page.wait_for_selector("#report-content thead a")
         by_class = _hash(page)
@@ -906,6 +910,24 @@ def test_the_classes_list_and_a_class_page_refuse_from_after_to_typed(
         page.close()
 
 
+def _mark_register_bar(page):
+    page.evaluate(
+        "() => { document.getElementById('reg-start').closest('.toolbar')"
+        ".dataset.beforeChange = '1'; }"
+    )
+
+
+def _register_redrawn(page):
+    """The register drawn again after a change of its dates: its date bar
+    is a new one, without the mark. A date typed before the redraw went
+    into the old bar, which the redraw then replaced (#1095: seen on CI,
+    where settle()'s quiet moment came before the redraw)."""
+    page.wait_for_function(
+        "() => { const s = document.getElementById('reg-start');"
+        " return !!s && !s.closest('.toolbar').dataset.beforeChange; }"
+    )
+
+
 def test_a_register_refuses_from_after_to_typed_before_touching_its_address(
     browser, company, books
 ):
@@ -943,14 +965,18 @@ def test_a_register_refuses_from_after_to_typed_before_touching_its_address(
         assert page.locator("#page-content tbody tr").count() == rows
 
         # only a To in use: From typed past it is refused, and "to" is kept
+        _mark_register_bar(page)
         page.get_by_role("button", name="Clear", exact=True).click()
         page.wait_for_function(
             "() => document.getElementById('reg-start').value === ''"
         )
+        _register_redrawn(page)
         settle(page, handled)
+        _mark_register_bar(page)
         page.fill("#reg-end", "2026-08-31")
         page.dispatch_event("#reg-end", "change")
         page.wait_for_function("() => location.hash.includes('end_date=2026-08-31')")
+        _register_redrawn(page)
         settle(page, handled)
         page.fill("#reg-start", "2026-09-01")
         page.dispatch_event("#reg-start", "change")
@@ -1486,32 +1512,49 @@ def test_sales_by_item_opens_on_the_fiscal_year_and_names_an_item_as_it_is(
 
 # ── #395: a pinned card is first, and stays so after a reload ──────────────
 
-PIN = '#page-content .card-pin[data-pin="ap-aging"]'
-FIRST_CARD = "() => document.querySelector('#page-content a.card-link').dataset.rowKey"
+PIN = '#page-content .card-pin[data-pin="trial-balance"]'
+STARRED = """() => [...document.querySelectorAll('#starred-reports a.card-link')].map(a => a.dataset.rowKey)"""
+ALL_OPEN = "() => !document.getElementById('all-reports').hidden"
 
 
-def test_a_pinned_card_leads_the_report_center_and_a_reload_keeps_it(
+def test_a_starred_card_joins_the_starred_reports_and_a_reload_keeps_it(
     browser, company, books
 ):
-    """The star on A/P Aging pins it: pressed, the card first on the grid;
-    the pins are a preference (report_center_pins), so a fresh document
-    at #/reports still leads with it; the star again unpins it."""
+    """#395, #794: the page opens on the starting stars with All reports
+    folded; the star on Trial Balance (under All reports) moves it to the
+    end of the starred ones, focus on its star; the stars are a preference
+    (report_center_pins), so a fresh document keeps it; unstarring puts it
+    back under All reports."""
+    four = [
+        "report:profit-loss",
+        "report:balance-sheet",
+        "report:ar-aging",
+        "report:ap-aging",
+    ]
     page = _open_at(browser, company, "#/reports")[0]
     try:
-        assert page.evaluate(FIRST_CARD) != "report:ap-aging"
+        assert page.evaluate(STARRED) == four
+        assert not page.evaluate(ALL_OPEN)
+        page.click("#all-reports-toggle")
         assert page.get_attribute(PIN, "aria-pressed") == "false"
         page.click(PIN)
-        page.wait_for_function(f"() => ({FIRST_CARD})() === 'report:ap-aging'")
+        page.wait_for_function(f"() => ({STARRED})().includes('report:trial-balance')")
+        assert page.evaluate(STARRED) == four + ["report:trial-balance"]
         assert page.get_attribute(PIN, "aria-pressed") == "true"
-        assert page.evaluate("() => document.activeElement.dataset.pin") == "ap-aging"
+        assert (
+            page.evaluate("() => document.activeElement.dataset.pin") == "trial-balance"
+        )
     finally:
         page.close()
     page = _open_at(browser, company, "#/reports")[0]
     try:
-        assert page.evaluate(FIRST_CARD) == "report:ap-aging"
+        assert page.evaluate(STARRED) == four + ["report:trial-balance"]
         page.click(PIN)
-        page.wait_for_function(f"() => ({FIRST_CARD})() !== 'report:ap-aging'")
-        assert page.get_attribute(PIN, "aria-pressed") == "false"
+        page.wait_for_function(f"() => !({STARRED})().includes('report:trial-balance')")
+        assert (
+            page.locator('#all-reports a[data-row-key="report:trial-balance"]').count()
+            == 1
+        )
     finally:
         page.close()
 
@@ -1555,14 +1598,19 @@ def test_all_dates_runs_from_the_first_transaction_and_stays_in_the_address(
         q = _query(_hash(page))
         assert q["period"] == "all_dates"
         assert (q["start_date"], q["end_date"]) == (first, today)
+        # Prev / Next have nothing to step to on All dates: disabled (#813)
+        steps = "() => ['#report-period-prev', '#report-period-next'].map(s => document.querySelector(s).disabled)"
+        assert page.evaluate(steps) == [True, True]
         # the period is picked from the list like any other
         page.select_option("#report-period-select", "this_year_to_date")
         settle(page, handled)
         page.wait_for_function("() => /period=this_year_to_date/.test(location.hash)")
+        assert page.evaluate(steps) == [False, False]
         page.select_option("#report-period-select", "all_dates")
         settle(page, handled)
         page.wait_for_function("() => /period=all_dates/.test(location.hash)")
         assert _query(_hash(page))["start_date"] == first
+        assert page.evaluate(steps) == [True, True]
     finally:
         page.close()
     page = _open_at(browser, company, "#/reports/balance-sheet")[0]

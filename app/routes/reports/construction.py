@@ -21,7 +21,7 @@ from app.models.users import ROLE_ACCOUNTANT, ROLE_ADMIN
 from app.routes._helpers import refuse_unknown_filters
 from app.routes._roles import current_role
 from app.routes.reports._router import router
-from app.schemas.common import StrictModel
+from app.schemas.common import BIGINT_MAX, BIGINT_MIN, StrictModel
 from app.routes.reports.nonprofit import _cash_words
 from app.routes.reports.financial import (
     _company_name,
@@ -60,6 +60,9 @@ def _pdf_cell(value, kind: str) -> str:
     if kind == "num":
         # a count that can be fractional (a bill split across jobs): trim zeros
         return f"{float(value):g}"
+    if kind == "num1":
+        # an average read beside its total: always one decimal (15.0, 11.7)
+        return f"{float(value):.1f}"
     return str(value)
 
 
@@ -72,7 +75,7 @@ def _csv_cell(value, kind: str):
         return _Percent(float(value))
     if kind == "int":
         return int(value)
-    if kind == "num":
+    if kind in ("num", "num1"):
         return float(value)
     return value
 
@@ -106,8 +109,14 @@ _STATUS_Q = Annotated[
     Optional[str],
     Query(description="One job status; default leaves out closed and not-awarded"),
 ]
-_JOB_Q = Annotated[Optional[int], Query(description="Only this job")]
-_CUST_Q = Annotated[Optional[int], Query(description="Only this customer's jobs")]
+# bounded so an id past a 64-bit integer is a 422, not a database overflow
+_JOB_Q = Annotated[
+    Optional[int], Query(description="Only this job", ge=BIGINT_MIN, le=BIGINT_MAX)
+]
+_CUST_Q = Annotated[
+    Optional[int],
+    Query(description="Only this customer's jobs", ge=BIGINT_MIN, le=BIGINT_MAX),
+]
 _CLOSED_Q = Annotated[bool, Query(description="Include closed jobs")]
 
 
@@ -1344,7 +1353,7 @@ def _job_profitability_grid(data: dict) -> dict:
 def job_profitability_pdf(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    customer_id: int = Query(default=None),
+    customer_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     basis: str = Query(default=None),
     db: Session = Depends(get_db),
 ):
@@ -1388,7 +1397,7 @@ def job_profitability_csv(
     request: Request,
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    customer_id: int = Query(default=None),
+    customer_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     basis: str = Query(default=None),
     db: Session = Depends(get_db),
 ):
@@ -1563,12 +1572,17 @@ def cost_tree_period(tree: dict) -> str:
     """The period line: Job to date, or the dates the actuals were read for."""
     start, end = tree.get("start_date"), tree.get("end_date")
     if start and end:
-        return f"{start} — {end}"
-    if end:
-        return f"Job to date through {end}"
-    if start:
-        return f"From {start}"
-    return "Job to date"
+        period = f"{start} — {end}"
+    elif end:
+        period = f"Job to date through {end}"
+    elif start:
+        period = f"From {start}"
+    else:
+        period = "Job to date"
+    # Hide zero balances (#1052) says so, as the financial reports do (#625)
+    if tree.get("hide_zero"):
+        period += " (zero balances hidden)"
+    return period
 
 
 def _cost_tree_shows_uncoded(un: dict) -> bool:
@@ -1669,6 +1683,23 @@ def _cost_tree_rows(tree: dict, opened=None) -> list[dict]:
                 "figures": _uncommitted_figures(before),
             }
         )
+    ur = tree.get("unassigned_revenue")
+    if ur and (
+        ur["lines"] or ur["figures"]["est_revenue"] or ur["figures"]["act_revenue"]
+    ):
+        # revenue with no cost code and no cost type (#1066): a row of its
+        # own, so the revenue columns foot to the Total row
+        rows.append(
+            {
+                "kind": "revenue_uncoded",
+                "cost_type": "",
+                "code": "",
+                "name": "Revenue with no cost code",
+                "label": "Revenue with no cost code",
+                "depth": 0,
+                "figures": ur["figures"],
+            }
+        )
     jl = tree["job_level_budget"]
     if jl["original"] or jl["changes"] or jl["est_revenue"]:
         rows.append(
@@ -1690,8 +1721,8 @@ _COST_TREE_NOTE = (
     "for the period."
 )
 
-# A contractor's revenue by section, beside the section's cost (the tree's
-# type branches carry cost only: a pay application's revenue has no type).
+# A contractor's revenue by section, beside the section's cost, with the
+# billed markups spread over the sections their budget went to.
 _REVENUE_SECTION_COLUMNS = [
     {"key": "budget", "label": "Budget", "kind": "money"},
     {"key": "actual", "label": "Actual cost", "kind": "money"},

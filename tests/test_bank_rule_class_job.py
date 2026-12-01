@@ -256,10 +256,10 @@ def test_the_migration_adds_the_columns_and_walks_back(tmp_path):
     db = tmp_path / "rules.db"
     cfg = _cfg(db)
     script = ScriptDirectory.from_config(cfg)
-    # John's build: its own merge revision (d2e3f4a5b6c8) is the head, on
-    # top of 2.31.14's (token payroll and imports, #755)
-    assert "f3b9d2e6a1c7" in script.get_revision("d2e3f4a5b6c8").down_revision
-    assert script.get_heads() == ["d2e3f4a5b6c8"]
+    # John's build: its own merge revision (e3f4a5b6c7d9) is the head, on
+    # top of 2.32.0's (the estimate void, #1128) and John's earlier one
+    assert "c1128e5a7d0f" in script.get_revision("e3f4a5b6c7d9").down_revision
+    assert script.get_heads() == ["e3f4a5b6c7d9"]
     assert script.get_revision(REVISION).down_revision == "4810bd59e481"
     command.upgrade(cfg, REVISION)  # its own step, not the chain (#770)
     engine = create_engine(f"sqlite:///{db}")

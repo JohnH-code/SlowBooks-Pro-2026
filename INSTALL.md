@@ -1,13 +1,13 @@
 # Installation Guide
 
-Ways to run Slowbooks Pro 2026.
+Ways to run SlowBooks Pro 2026.
 
 ---
 
 ## Option 0: Windows installer
 
 **Recommended for Windows users.** No Docker, no WSL2, no command line —
-Slowbooks Pro runs as a normal desktop app in its own window (no browser
+SlowBooks Pro runs as a normal desktop app in its own window (no browser
 tab). The installer is digitally signed, so Windows shows a verified
 publisher instead of a SmartScreen warning.
 
@@ -90,6 +90,16 @@ The app runs with no console window — quietly in the background like any
 other desktop app. If something goes wrong before the app window can open, a
 small popup explains it, and full details are written to
 `%LOCALAPPDATA%\SlowBooksPro\data\launcher.log`.
+
+### The portable .zip
+
+The release also has a portable `SlowBooksPro-windows-x64.zip`. Before you
+extract it, right-click the downloaded .zip, choose **Properties**, tick
+**Unblock** at the bottom and press **OK**; then extract each version into
+its own folder (for example `SlowBooks Pro 2.32.0`). If it was extracted
+without that, SlowBooks Pro removes the download mark from its own .NET
+DLLs when it starts, and says so in `launcher.log`. It keeps its books in
+the same `%LOCALAPPDATA%\SlowBooksPro` as the installed app.
 
 ### Microsoft Edge WebView2 (the app window)
 
@@ -224,6 +234,13 @@ Open **http://localhost:3001** in your browser.
 > is the whole recipe, and [docs/tls-proxy-setup.md](docs/tls-proxy-setup.md)
 > covers the proxy, `FORWARDED_ALLOW_IPS` and `RATE_LIMIT_STORAGE_URI`.
 
+> The **About** box of a Docker build shows the version alone, such as
+> `2.32.0`. To show the commit after it (`2.32.0+<commit>`), so two builds of
+> one version can be told apart, build with
+> `SLOWBOOKS_COMMIT=$(git rev-parse HEAD) docker compose up --build` (Linux
+> and macOS shells; in PowerShell run `$env:SLOWBOOKS_COMMIT = git rev-parse HEAD`
+> first, then `docker compose up --build`). It is optional.
+
 > On Windows, **Option 0** avoids all of this (no Docker at all, secret
 > generated for you, opens a desktop window, and serves the office as Server
 > Edition from the same install).
@@ -232,9 +249,9 @@ Open **http://localhost:3001** in your browser.
 
 1. PostgreSQL 17 starts and creates the `bookkeeper` database
 2. Alembic runs all migrations (the complete schema — no table depends on app startup)
-3. Chart of Accounts is seeded (56 accounts, including the payroll-liability accounts and 6810 Depreciation Expense; a corporation's or partnership's chart adds its equity accounts) and a default Equipment asset type
+3. Chart of Accounts is seeded (57 accounts, including the payroll-liability accounts and 6810 Depreciation Expense; a corporation's or partnership's chart adds its equity accounts) and a default Equipment asset type
 4. Uvicorn starts serving the app on port 3001
-5. On first visit, you'll be prompted to set an operator password (min 8 characters)
+5. On first visit, a setup form asks for your name and email, the company name, the company email (optional), the legal entity, whether to use account numbers, and a password (at least 8 characters, typed twice)
 
 ### Loading demo data
 
@@ -279,6 +296,14 @@ such as `ufw`; the bind address is what keeps it off the network.
 For production, use `docker-compose.prod.yml`, which publishes neither service
 and expects your own TLS-terminating reverse proxy in front.
 
+Wherever it is reachable, SlowBooks Pro tells search engines not to list it:
+every response carries `X-Robots-Tag: noindex, nofollow, noarchive`, and
+`/robots.txt` lets them fetch pages so they see it. That is no substitute for
+the sign-in, a strong password and exposing the server no more than you need.
+An address a search engine already lists drops out as it is crawled again; to
+have it removed sooner, use that search engine's own removal request for a
+site you control.
+
 ### Allowing a different browser origin
 
 CORS defaults to `http://localhost:APP_PORT` and `http://127.0.0.1:APP_PORT`.
@@ -307,7 +332,20 @@ docker compose cp slowbooks:/app/backups ./my-backups
 
 - Python 3.13 (CI gates against 3.13; 3.12 is verified working)
 - PostgreSQL 17 (Docker image ships 17-alpine; older 16 still works for native installs)
-- System libraries for WeasyPrint
+- System libraries for WeasyPrint (see below)
+
+### PDFs need WeasyPrint
+
+Every Save PDF (invoices, statements, reports, checks, tax forms) is drawn
+by WeasyPrint, which loads the Pango and Cairo libraries. The Windows
+installer, the macOS app and the Docker image carry all of it. A source
+install needs the `weasyprint` package (it is in `requirements.txt`) and
+Pango on the system: the `apt install` line below on Linux,
+`brew install pango` on macOS, and on a Windows server run from source the
+Pango libraries that WeasyPrint's own installation guide names for Windows.
+Without them the app still runs, Print still works (it is the browser's
+own print of the same page), and each PDF route answers 503 with one
+sentence pointing here instead of failing.
 
 ### Steps
 
@@ -328,7 +366,7 @@ sudo apt install -y tesseract-ocr poppler-utils
 sudo apt install -y gir1.2-webkit2-4.1
 
 # Create database
-sudo -u postgres createuser bookkeeper -P    # password: bookkeeper
+sudo -u postgres createuser bookkeeper -P --createdb    # password: bookkeeper; --createdb lets Companies → New Company work
 sudo -u postgres createdb bookkeeper -O bookkeeper
 
 # Clone
@@ -345,6 +383,7 @@ pip install -r requirements.txt
 
 # Set up environment
 cp .env.example .env
+chmod 600 .env    # it holds the database password and the encryption secret
 # Edit .env if your database credentials differ, and set these three:
 #     APP_DEBUG=true                # a development install; see below
 #     APP_HOST=127.0.0.1            # the example ships 0.0.0.0, the whole LAN
@@ -396,7 +435,7 @@ brew services start postgresql@17
 brew link --force postgresql@17
 
 # Create database
-createuser bookkeeper -P    # password: bookkeeper
+createuser bookkeeper -P --createdb    # password: bookkeeper; --createdb lets Companies → New Company work
 createdb bookkeeper -O bookkeeper
 
 # Clone and install into a virtual environment (Homebrew's Python refuses a
@@ -414,10 +453,45 @@ export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib"
 # Set up and run: the same .env edits as the Linux install above
 # (APP_DEBUG=true, APP_HOST=127.0.0.1, a real PAYROLL_ENCRYPTION_SECRET)
 cp .env.example .env
+chmod 600 .env
 alembic upgrade head
 python scripts/seed_database.py
 python run.py
 ```
+
+---
+
+## Upgrading a company file from before 2.29.0
+
+SlowBooks Pro upgrades a company file the first time a new version opens
+it. From 2.32.0 on, that upgrade starts at 2.29.0 (October 2026): a company
+file, or a backup, that has not been opened since a release before 2.29.0
+is left exactly as it is, and the app says so in one sentence:
+
+> This company file is from before SlowBooks Pro 2.29.0. Open it once with
+> 2.31.14, then upgrade: https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/releases/tag/v2.31.14
+
+The company picker shows the same sentence under that file, and every other
+company opens as before. To bring the file forward:
+
+1. Install **2.31.14** from its release page,
+   <https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/releases/tag/v2.31.14>
+   (the Windows and macOS installers stay downloadable there), over the
+   current install. Your companies and settings are kept.
+2. Open the company file once, and sign in: 2.31.14 upgrades it from any
+   earlier release.
+3. Install the current release again. It opens the file as usual.
+
+The same applies to a backup from before 2.29.0: restore it with 2.31.14,
+then upgrade. A restore on the current release refuses it before anything
+is written, and the books you have are left as they are.
+
+Docker and native installs: `alembic upgrade head` refuses a database from
+before 2.29.0 with the same sentence and changes nothing. Run the 2.31.14
+image (`git checkout v2.31.14` for a native install) against it once with
+`alembic upgrade head`, then come back to the current release. A new,
+empty database is not affected: it is built through every migration as
+before.
 
 ---
 

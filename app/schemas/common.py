@@ -343,6 +343,33 @@ _TAX_RATE_DOC = dict(
 TaxRate = Annotated[Decimal, AfterValidator(_check_tax_rate), Field(**_TAX_RATE_DOC)]
 TaxRateFloat = Annotated[float, AfterValidator(_check_tax_rate), Field(**_TAX_RATE_DOC)]
 
+# The unit sentence every tax_rate field's description starts with.
+TAX_RATE_DESCRIPTION = _TAX_RATE_DOC["description"]
+
+# A NEW sales document's rate (#1129): left out, or null, it is the company's
+# Default Tax Rate (Settings), as the app's form starts the document; 0 is
+# no tax and is kept. A tax-exempt customer or document, or a document for
+# a tax-exempt job (its switch starts on, #864), keeps the rate and is
+# charged no tax on any line, as on the form. The routes fill it in with
+# app.services.settings_service.default_sales_tax_rate.
+_NEW_TAX_RATE_DOC = dict(
+    _TAX_RATE_DOC,
+    description=(
+        TAX_RATE_DESCRIPTION
+        + " Left out (or null) on a new document: the company's Default Tax "
+        "Rate from Settings, as the app's form starts one; send 0 for no tax. "
+        "A non-taxable customer, a tax_exempt document, or a document for a "
+        "tax-exempt job (whose tax_exempt starts on, as on the form) keeps "
+        "that rate and is charged no tax."
+    ),
+)
+NewTaxRate = Annotated[
+    Optional[Decimal], AfterValidator(_check_tax_rate), Field(**_NEW_TAX_RATE_DOC)
+]
+NewTaxRateFloat = Annotated[
+    Optional[float], AfterValidator(_check_tax_rate), Field(**_NEW_TAX_RATE_DOC)
+]
+
 
 def _tax_rate_json(value) -> str:
     """A document's tax rate as the API writes it: four places as before
@@ -384,6 +411,9 @@ Discount = Annotated[Decimal, AfterValidator(_check_discount)]
 # (#665: discount_account_id/invoice_id/bill_id of 2**63 or more). The 422's
 # sentence names the field ("Discount account must be ... or less.").
 BIGINT_MAX = 9223372036854775807
+# The smallest a signed 64-bit column holds; a filter id below it overflowed
+# the same way (#855).
+BIGINT_MIN = -BIGINT_MAX - 1
 
 StrictId = Annotated[StrictInt, Field(ge=1, le=BIGINT_MAX)]
 
@@ -435,3 +465,12 @@ def WholeCents(label: str, kind=Decimal):
     """A money field of `kind` (Decimal, or float where a route still does
     float arithmetic) that refuses anything finer than a cent (#747)."""
     return Annotated[kind, BeforeValidator(whole_cents(label))]
+
+
+def check_quarter(v: int) -> int:
+    """A calendar quarter, 1 to 4: quarter 5 was a 400 where year 10000 is a
+    422 (#810), so a tax form's quarter is refused the way its year is, in
+    the 422 shape with this sentence as its message."""
+    if v not in (1, 2, 3, 4):
+        raise ValueError("Quarter must be 1, 2, 3 or 4.")
+    return v

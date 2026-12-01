@@ -5,7 +5,8 @@ anywhere Python does). What it does, in order:
 
   1. Prepares .env (copies .env.example on first run, generates a real
      PAYROLL_ENCRYPTION_SECRET, sets APP_DEBUG=true / FORCE_HTTPS=false /
-     APP_HOST=127.0.0.1 — correct for a loopback-only desktop install).
+     APP_HOST=127.0.0.1 — correct for a loopback-only desktop install;
+     --serve-lan writes SLOWBOOKS_SERVER_EDITION=1 and APP_DEBUG=false).
   2. Shows a company picker (like QuickBooks' "File → Open Company"):
      each company is its own SQLite file under
      the platform's per-user application-data directory, tracked in
@@ -255,6 +256,153 @@ def _bootstrap_frozen_macos_runtime() -> None:
         pass
 
 
+# A portable copy extracted from a downloaded .zip (Windows). Explorer's
+# Extract All copies the download's internet mark (the Zone.Identifier
+# stream) onto every file it extracts, and .NET Framework, which pywebview's
+# window runs on through pythonnet, will not load a marked DLL: the window
+# never opened, and the message blamed WebView2. Unblocking the .zip before
+# extracting avoids it; these do the same for the program's own .NET DLLs
+# only, after the person has chosen to start the signed program.
+_ZONE_STREAM = ":Zone.Identifier"
+
+
+def _has_zone_mark(path: str) -> bool:
+    """Does Windows mark this file as downloaded? (Its Zone.Identifier
+    stream; on any other system the open fails and the answer is no.)"""
+    try:
+        with open(path + _ZONE_STREAM, "rb"):
+            return True
+    except OSError:
+        return False
+
+
+def _remove_zone_mark(path: str) -> None:
+    """What Properties > Unblock does to one file."""
+    os.remove(path + _ZONE_STREAM)
+
+
+# The only DLLs whose mark matters: the .NET assemblies that pythonnet and
+# pywebview load through .NET Framework (shown on Windows 11, Nov 2026).
+# The native DLLs, the .pyd files and clr_loader's DLL load with the mark,
+# so they keep it. Each is a folder under _internal, and only the DLLs
+# directly in it (not webview/lib/runtimes/, the native loaders).
+_MANAGED_DLL_FOLDERS = (("pythonnet", "runtime"), ("webview", "lib"))
+_MANAGED_DLL_FOLDER_NAMES = " and ".join(
+    "\\".join(parts) for parts in _MANAGED_DLL_FOLDERS
+)
+
+
+def _is_bundle_folder(root: Path) -> bool:
+    """Is ``root`` the "_internal" folder directly beside the running exe,
+    the layout this copy was built with? Anything else (a future build that
+    puts its files beside the exe, a source run) is never touched."""
+    exe_dir = Path(sys.executable).parent
+    return root.name.lower() == "_internal" and os.path.normcase(
+        os.path.abspath(root.parent)
+    ) == os.path.normcase(os.path.abspath(exe_dir))
+
+
+def _marked_program_dlls(root: Path) -> list[Path]:
+    """The .NET DLLs in the named folders of the program's own folder that
+    carry the internet mark. Each path is resolved and must stay inside the
+    resolved program folder, so a junction or symbolic link that leads out
+    of it is never followed."""
+    try:
+        base = root.resolve(strict=True)
+    except OSError:
+        return []
+    found = []
+    for parts in _MANAGED_DLL_FOLDERS:
+        try:
+            entries = list(root.joinpath(*parts).iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.suffix.lower() != ".dll":
+                continue
+            try:
+                real = entry.resolve(strict=True)
+            except OSError:
+                continue
+            if not real.is_relative_to(base) or not real.is_file():
+                continue
+            if _has_zone_mark(str(real)):
+                found.append(real)
+    return sorted(found)
+
+
+def _is_installed_copy() -> bool:
+    """The installer leaves its uninstaller beside the exe; a portable copy
+    has none."""
+    return (Path(sys.executable).parent / "unins000.exe").exists()
+
+
+def unblock_portable_copy(root: Path | None = None) -> list[Path]:
+    """Remove the internet mark from the portable copy's own .NET DLLs (the
+    named folders in ``root`` only), so the window can open. Nothing happens
+    on the installed copy, outside Windows, from source, when ``root`` is
+    not the "_internal" folder beside the exe, or when no DLL is marked.
+    Returns the DLLs still marked (the folder may be read-only), for the
+    message."""
+    if not (FROZEN and sys.platform == "win32") or _is_installed_copy():
+        return []
+    root = ROOT if root is None else root
+    if not _is_bundle_folder(root):
+        return []
+    started = time.perf_counter()
+    marked = _marked_program_dlls(root)
+    left = []
+    for path in marked:
+        try:
+            _remove_zone_mark(str(path))
+        except OSError:
+            left.append(path)
+    took = round((time.perf_counter() - started) * 1000)
+    if len(left) < len(marked):
+        print(
+            f"This copy was extracted from a downloaded .zip, so Windows had "
+            f"marked its files as downloaded; the mark was removed from "
+            f"{len(marked) - len(left)} .NET DLLs in {_MANAGED_DLL_FOLDER_NAMES} "
+            f"under {root}, as Unblock does, so the window can open "
+            f"({took} ms). No other file was changed."
+        )
+    if left:
+        print(
+            f"The mark could not be removed from {len(left)} of its .NET "
+            f"DLLs, for example {left[0]}."
+        )
+    return left
+
+
+def _still_marked() -> bool:
+    """Are any of this copy's .NET DLLs still marked as downloaded? (For the
+    message when the window fails; an error here is a no.)"""
+    try:
+        return bool(_marked_program_dlls(ROOT))
+    except Exception:
+        return False
+
+
+def _blocked_download_message() -> str:
+    """The window could not open because this copy's DLLs are still marked
+    as downloaded, so Windows will not load them."""
+    return (
+        "Windows has marked this copy's own files as downloaded from "
+        "the internet, and will not load them. That happens when a downloaded "
+        ".zip is extracted without being unblocked first. SlowBooks Pro could "
+        "not remove the mark itself (the folder may be read-only). WebView2 "
+        "is probably not the problem.\n"
+        "\n"
+        "To fix it:\n"
+        "  1. Close this message.\n"
+        "  2. Right-click the downloaded .zip and choose Properties.\n"
+        "  3. At the bottom of the General tab, tick Unblock, then press OK.\n"
+        "  4. Extract the .zip again, into a new folder, and start "
+        "SlowBooksPro.exe from there.\n"
+        f"Or install SlowBooks Pro with its installer, {WINDOWS_INSTALLER}."
+    )
+
+
 if FROZEN:
     if sys.platform == "win32":
         _bootstrap_frozen_runtime()
@@ -299,8 +447,21 @@ def set_env_value(key: str, value: str) -> None:
     env_file().write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def prepare_env() -> None:
-    """Idempotent first-run .env preparation."""
+def _name_env_file() -> str:
+    """Name the .env app modules load (SLOWBOOKS_ENV_FILE) unless one is
+    named already (#812): a rig or a shell that points the app at its own
+    .env keeps it. An empty value names nothing."""
+    if not os.environ.get("SLOWBOOKS_ENV_FILE"):
+        os.environ["SLOWBOOKS_ENV_FILE"] = str(env_file())
+    return os.environ["SLOWBOOKS_ENV_FILE"]
+
+
+def prepare_env(server_edition: bool = False) -> None:
+    """Idempotent first-run .env preparation.
+
+    ``server_edition`` is a --serve-lan run that serves beyond loopback: its
+    .env gets SLOWBOOKS_SERVER_EDITION=1 with APP_DEBUG=false (#812) instead
+    of the window's APP_DEBUG=true."""
     env_file().parent.mkdir(parents=True, exist_ok=True)
     if not env_file().exists():
         if ENV_EXAMPLE.exists():
@@ -319,13 +480,26 @@ def prepare_env() -> None:
             print(f"WARNING: could not restrict permissions on {env_file()}")
 
     # Any app modules imported after this point must read the writable desktop
-    # environment, never a bundled .env.
-    os.environ["SLOWBOOKS_ENV_FILE"] = str(env_file())
+    # environment, never a bundled .env -- unless an env file is named
+    # already, which is kept (#812).
+    _name_env_file()
 
-    # APP_DEBUG=true is correct here because this deployment only ever talks
-    # to 127.0.0.1: it disables the HTTPS/TLS production gates (which don't
-    # apply to loopback traffic) and nothing else security-critical.
-    set_env_value("APP_DEBUG", "true")
+    if server_edition:
+        # Server Edition (#812): plain HTTP to the office network is the one
+        # production check it needs waived, and SLOWBOOKS_SERVER_EDITION=1
+        # waives that alone; debug stays off. A host set up before 2.32.0
+        # has APP_DEBUG=true here, which this replaces.
+        set_env_value("SLOWBOOKS_SERVER_EDITION", "1")
+        set_env_value("APP_DEBUG", "false")
+    else:
+        # APP_DEBUG=true is correct here because this deployment only ever
+        # talks to 127.0.0.1: it disables the HTTPS/TLS production gates
+        # (which don't apply to loopback traffic) and nothing else
+        # security-critical. A quick trial's --serve-lan shares this .env
+        # with the window, so its switch is put back to 0.
+        set_env_value("APP_DEBUG", "true")
+        if get_env_value("SLOWBOOKS_SERVER_EDITION") is not None:
+            set_env_value("SLOWBOOKS_SERVER_EDITION", "0")
     set_env_value("FORCE_HTTPS", "false")
     # Loopback only — the desktop app is single-user, never a LAN server.
     set_env_value("APP_HOST", "127.0.0.1")
@@ -397,10 +571,15 @@ def _server_env(
         env[desktop_window.SECRET_ENV] = _WINDOW_ENV["secret"]
         if _WINDOW_ENV.get("recovery"):
             env[desktop_window.RECOVERY_OPENED_ENV] = "1"
+    # Beyond loopback is Server Edition (#812): its switch waives the HTTPS
+    # start-up check alone and debug stays off. The window's loopback
+    # server keeps APP_DEBUG=true.
+    lan = bind_host != "127.0.0.1"
     env.update(
         {
             "DATABASE_URL": db_url,
-            "APP_DEBUG": "true",
+            "APP_DEBUG": "false" if lan else "true",
+            "SLOWBOOKS_SERVER_EDITION": "1" if lan else "0",
             "FORCE_HTTPS": "false",
             "APP_HOST": bind_host,
             # Server Edition groundwork: anything beyond loopback flips the
@@ -411,7 +590,9 @@ def _server_env(
             # Where app/config.py loads .env from (the install dir is
             # read-only when frozen), and the flag the frontend uses to
             # enable desktop-only behavior like the update check.
-            "SLOWBOOKS_ENV_FILE": str(env_file()),
+            # An env file already named is kept (#812).
+            "SLOWBOOKS_ENV_FILE": os.environ.get("SLOWBOOKS_ENV_FILE")
+            or str(env_file()),
             "SLOWBOOKS_DESKTOP": "1",
         }
     )
@@ -541,6 +722,8 @@ def wait_for_health(
         # step never reached the picker or launcher.log.
         if progress_path is not None:
             state = startup_progress.read(progress_path)
+            if startup_progress.reason(state):
+                return False  # the server refused the file and said why (#769)
             if state is not None and state != seen:
                 seen = state
                 changed_at = started
@@ -642,6 +825,18 @@ def launch_company(
         except company_file.CompanyFileLocked as exc:
             raise RuntimeError(str(exc)) from exc
 
+    # A file from before 2.29.0 (#769), or one last opened by a newer
+    # SlowBooks Pro (W-186), is not migrated by this build: read as it
+    # lies, refused with one sentence before anything opens it writable or
+    # remembers it as the last company, and recorded where the wait for the
+    # server reads its reasons.
+    from app.services import migration_floor, startup_progress
+
+    refused = migration_floor.file_refusal(db_path, key)
+    if refused:
+        startup_progress.refuse(refused, startup_progress_path())
+        migration_floor.refuse(refused)
+
     # A second launch while the app is already open would lose the fight
     # for the port and fail confusingly -- say what's actually wrong.
     if _server_already_running(port):
@@ -658,8 +853,6 @@ def launch_company(
 
     migrate(db_url, output=output, key=key)
 
-    from app.services import startup_progress
-
     progress_path = startup_progress_path()
     startup_progress.clear(progress_path)  # a note from an earlier run
     if on_progress is not None:
@@ -675,7 +868,12 @@ def launch_company(
         on_progress=on_progress,
     ):
         stop_server(proc)
-        last = startup_progress.describe(startup_progress.read(progress_path))
+        state = startup_progress.read(progress_path)
+        refused = startup_progress.reason(state)
+        if refused:
+            # the server said why it will not open the file (#769)
+            raise RuntimeError(refused)
+        last = startup_progress.describe(state)
         raise RuntimeError(
             f"Server did not become healthy on port {port}. "
             + (
@@ -704,14 +902,28 @@ PICKER_HTML = """<!DOCTYPE html>
   body { font-family: "Segoe UI", system-ui, sans-serif; background: #f4f6f8;
          margin: 0; display: flex; justify-content: center; }
   .wrap { max-width: 460px; width: 100%; padding: 40px 24px; }
+  .pw-eye-wrap { position: relative; display: block; }
+  .pw-eye-wrap > input { width: 100%; padding-right: 34px; box-sizing: border-box; }
+  .pw-eye { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 26px; height: 26px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #667; cursor: pointer; font-size: 15px; line-height: 1; }
+  .pw-eye[aria-pressed="true"], .pw-eye:hover { color: #1a2b3c; }
+  .pw-eye:focus-visible { outline: 2px solid #a37a29; outline-offset: 1px; }  /* the theme's --focus-ring (#1020) */
   h1 { font-size: 22px; margin: 0 0 4px; color: #1a2b3c; }
   .sub { color: #667; font-size: 13px; margin-bottom: 24px; }
   .company { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
              padding: 14px 16px; margin-bottom: 10px; cursor: pointer;
              display: flex; justify-content: space-between; align-items: center; }
   .company:hover { border-color: #2f6fed; box-shadow: 0 1px 4px rgba(47,111,237,.15); }
+  .company .logo { flex: none; width: 96px; height: 40px; object-fit: contain; margin-right: 14px; }
+  .company .logo + div { flex: 1; min-width: 0; }
   .company .name { font-weight: 600; color: #1a2b3c; }
   .company .file { font-size: 11px; color: #99a; }
+  .company .note { font-size: 12px; color: #a0522d; margin-top: 4px; line-height: 1.4; }
+  .company.missing { cursor: default; }
+  .company.missing:hover { border-color: #d8dee4; box-shadow: none; }
+  .company.missing .name { color: #778; }
+  .company .remove { flex: none; margin-left: 12px; padding: 6px 10px; border: 1px solid #c6ccd4; border-radius: 6px;
+                     background: #e8ecf1; color: #1a2b3c; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .company .remove:focus-visible { outline: 2px solid #a37a29; outline-offset: 1px; }
   .open { color: #2f6fed; font-size: 12px; font-weight: 600; }
   .newco { margin-top: 20px; background: #fff; border: 1px dashed #b9c2cc;
            border-radius: 8px; padding: 16px; }
@@ -735,6 +947,8 @@ PICKER_HTML = """<!DOCTYPE html>
                    color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
   #unlock button.alt { background: #e8ecf1; color: #1a2b3c; }
   #unlock button:disabled { background: #a9bce0; cursor: default; }
+  #unlock .pw-eye, #unlock .pw-eye:disabled { flex: none; padding: 0; border-radius: 4px; background: transparent; color: #667; width: 26px; height: 26px; }
+  #unlock .pw-eye[aria-pressed="true"], #unlock .pw-eye:hover { color: #1a2b3c; }
   #unlock .switch { font-size: 12px; color: #2f6fed; cursor: pointer; background: none; border: 0;
                     padding: 0; margin-top: 10px; text-decoration: underline; flex: none; font-weight: 400; }
 </style>
@@ -756,7 +970,7 @@ PICKER_HTML = """<!DOCTYPE html>
       <input id="unlock-user" autocomplete="username" list="unlock-admins">
       <datalist id="unlock-admins"></datalist>
       <label for="unlock-pass">Password</label>
-      <input id="unlock-pass" type="password" autocomplete="current-password">
+      <span class="pw-eye-wrap"><input id="unlock-pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" class="pw-eye" id="unlock-eye" aria-pressed="false" aria-label="Show password" title="Show password" onclick="toggleEye()"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M12 5C6.5 5 2.3 9.3 1 12c1.3 2.7 5.5 7 11 7s9.7-4.3 11-7c-1.3-2.7-5.5-7-11-7z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></span>
     </div>
     <div id="unlock-recovery" hidden>
       <label for="unlock-key">Recovery key</label>
@@ -772,12 +986,24 @@ PICKER_HTML = """<!DOCTYPE html>
 </div>
 <script>
 var unlocking = null;  // the file waiting for its key
+var EYE_ON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M12 5C6.5 5 2.3 9.3 1 12c1.3 2.7 5.5 7 11 7s9.7-4.3 11-7c-1.3-2.7-5.5-7-11-7z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+var EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M12 5C6.5 5 2.3 9.3 1 12c1.3 2.7 5.5 7 11 7s9.7-4.3 11-7c-1.3-2.7-5.5-7-11-7z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 20L20 4" stroke="currentColor" stroke-width="2"/></svg>';
+function setEye(show) {  // the show-password eye (#970, #997): the field and the button agree
+  var i = document.getElementById('unlock-pass'), b = document.getElementById('unlock-eye');
+  i.type = show ? 'text' : 'password';
+  b.setAttribute('aria-pressed', show ? 'true' : 'false');
+  b.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+  b.title = b.getAttribute('aria-label');
+  b.innerHTML = show ? EYE_OFF : EYE_ON;
+}
+function toggleEye() { setEye(document.getElementById('unlock-pass').type === 'password'); }
 function showUnlock(file, name, admins) {
   unlocking = file;
   document.getElementById('unlock-title').textContent = 'Unlock ' + (name || 'the company file');
   document.getElementById('unlock-admins').innerHTML = (admins || []).map(function (a) { return '<option value="' + esc(a) + '">'; }).join('');
   if ((admins || []).length === 1) document.getElementById('unlock-user').value = admins[0];
   document.getElementById('unlock-pass').value = '';
+  setEye(false);
   document.getElementById('unlock-key').value = '';
   document.getElementById('unlock').hidden = false;
   setStatus('');
@@ -813,10 +1039,11 @@ async function unlock() {
   setStatus((result && result.error) || 'Could not unlock the company file.', true);
   btn.disabled = false;
   document.getElementById('unlock-pass').value = '';
+  setEye(false);
   (recovery ? document.getElementById('unlock-key') : document.getElementById('unlock-pass')).focus();
 }
 document.addEventListener('keydown', function (e) {
-  if (e.key === 'Enter' && !document.getElementById('unlock').hidden && e.target.closest('#unlock')) unlock();
+  if (e.key === 'Enter' && !document.getElementById('unlock').hidden && e.target.closest('#unlock') && !e.target.closest('.pw-eye')) unlock();  // Enter on the eye only toggles it (#989)
 });
 function setStatus(msg, isError) {
   const el = document.getElementById('status');
@@ -856,21 +1083,55 @@ async function refresh() {
   list.innerHTML = info.companies.map(function (c) {
     const last = c.file === info.last_opened ? ' <span class="open">last opened</span>' : '';
     const sample = c.sample ? ' <span class="open">sample</span>' : '';
-    return '<div class="company" data-file="' + esc(c.file) + '">' +
+    // a company whose file was deleted by hand (#1054): said so, and taken
+    // off the list on request; nothing on disk is touched
+    if (c.missing) {
+      return '<div class="company missing" data-file="' + esc(c.file) + '">' +
+        '<div><div class="name">' + esc(c.name) + '</div>' +
+        '<div class="file">' + esc(c.file) + '</div>' +
+        '<div class="note">Missing: the company file is no longer in the company folder.</div></div>' +
+        '<button type="button" class="remove" data-remove="' + esc(c.file) + '">Remove from list</button></div>';
+    }
+    // its own logo, when the company turned it on (2.32.0): an image the
+    // launcher read from the file, never markup of the company's own
+    const logo = LOGO_URI.test(c.logo || '')
+      ? '<img class="logo" src="' + c.logo + '" alt="' + esc(c.name) + '">' : '';
+    return '<div class="company" data-file="' + esc(c.file) + '">' + logo +
       '<div><div class="name">' + esc(c.name) + sample + last + '</div>' +
-      '<div class="file">' + esc(c.file) + '</div></div>' +
+      '<div class="file">' + esc(c.file) + '</div>' +
+      (c.note ? '<div class="note">' + esc(c.note) + '</div>' : '') + '</div>' +
       '<div class="open">Open &rsaquo;</div></div>';
   }).join('');
-  list.querySelectorAll('.company').forEach(function (el) {
+  list.querySelectorAll('.company .logo').forEach(function (img) {
+    img.addEventListener('error', function () { img.remove(); });
+  });
+  list.querySelectorAll('.company:not(.missing)').forEach(function (el) {
     el.onclick = function () { openCompany(el.getAttribute('data-file'), el.querySelector('.name').firstChild.textContent); };
+  });
+  list.querySelectorAll('.company.missing .remove').forEach(function (btn) {
+    btn.onclick = function () { removeFromList(btn.getAttribute('data-remove'), btn.closest('.company').querySelector('.name').textContent); };
   });
   // First launch of the window: straight into the last company. The
   // sign-in screen it lands on offers "Choose a different company", and
-  // Sign out comes back here with auto_open off.
-  const last = info.companies.find(function (c) { return c.file === info.last_opened; });
+  // Sign out comes back here with auto_open off. Once only: the list
+  // drawn again after a Remove from list does not open anything.
+  const last = !autoOpenTried && info.companies.find(function (c) { return c.file === info.last_opened && !c.missing; });
   if (info.auto_open && last) {
     openCompany(last.file, last.name);
   }
+  autoOpenTried = true;
+}
+var autoOpenTried = false;
+// a logo as the launcher reads it: a data: image of a logo's own types
+var LOGO_URI = new RegExp('^data:image/(png|jpeg|gif|webp|svg[+]xml);base64,[A-Za-z0-9+/=]+$');
+async function removeFromList(file, name) {
+  const result = await window.pywebview.api.remove_from_list(file);
+  if (result && result.success) {
+    setStatus('Removed ' + (name || file) + ' from the list. Nothing in the company folder was changed.');
+  } else {
+    setStatus((result && result.error) || 'Could not remove the company from the list.', true);
+  }
+  await refresh();
 }
 async function openCompany(file, name) {
   setBusy(true);
@@ -910,6 +1171,40 @@ async function createCompany() {
   setStatus('Created. Opening…');
   await openCompany(result.file);
 }
+// Text size (#813): the size the company's pages keep, as CSS zoom, and
+// Ctrl + / Ctrl − / Ctrl 0 (Cmd on a Mac) and Ctrl + wheel step it here
+// as they do there (text_size.js, desktop_shim.js).
+var SIZES = [100, 115, 125, 150], textSize = 100;
+function applyTextSize(size) {
+  textSize = SIZES.indexOf(size) >= 0 ? size : 100;
+  document.documentElement.style.zoom = textSize === 100 ? '' : String(textSize / 100);
+}
+function stepTextSize(direction) {
+  var i = direction === 0 ? 0 : Math.max(0, Math.min(SIZES.length - 1, SIZES.indexOf(textSize) + direction));
+  applyTextSize(SIZES[i]);
+  try { window.pywebview.api.set_text_size(textSize); } catch (e) {}
+}
+document.addEventListener('keydown', function (e) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  var d = (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd') ? 1
+    : (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') ? -1 : e.key === '0' ? 0 : null;
+  if (d === null) return;
+  e.preventDefault();
+  stepTextSize(d);
+}, true);
+var wheelAt = 0;
+window.addEventListener('wheel', function (e) {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  e.preventDefault();
+  if (Date.now() - wheelAt < 250 || !e.deltaY) return;
+  wheelAt = Date.now();
+  stepTextSize(e.deltaY < 0 ? 1 : -1);
+}, { passive: false, capture: true });
+window.addEventListener('pywebviewready', function () {
+  try {
+    window.pywebview.api.text_size().then(function (r) { applyTextSize(r && r.size); }, function () {});
+  } catch (e) {}
+});
 window.addEventListener('pywebviewready', refresh);
 </script>
 </body>
@@ -1465,6 +1760,24 @@ class DocumentViewerApi:
         return _print_pdf(target)
 
 
+# The window's title (W-206): the product's name on the picker, and
+# "<company> — SlowBooks Pro 2026" while a company is open, as the page's
+# own document.title reads (app.js showCompany). WebView2 and macOS's
+# WebKit window never take a page's title, so the page hands the company's
+# name over (set_window_title) and the picker puts the plain one back.
+# Nothing finds the window by its title: a second launch is caught by the
+# port (_server_already_running), the gate's tools find it by its process
+# (Windows) or owner name (macOS), and DevTools targets by the page's title.
+WINDOW_TITLE = "SlowBooks Pro 2026"
+
+
+def window_title_for(company: str = "") -> str:
+    """The title for a company's name: control characters out, the name cut
+    to 100 characters; the plain product name for none."""
+    name = re.sub(r"[\x00-\x1f\x7f]+", " ", str(company or "")).strip()[:100].strip()
+    return f"{name} — {WINDOW_TITLE}" if name else WINDOW_TITLE
+
+
 class PickerApi:
     """js_api bridge, available as window.pywebview.api on both the company
     picker AND the main app window (the same Window object is reused --
@@ -1510,6 +1823,11 @@ class PickerApi:
         """Show already-fetched, already-authenticated HTML (an invoice/
         estimate print-preview page) in a new native window.
 
+        Since #823 a print sheet opens at a one-time address instead
+        (open_document_url); this is the page's fallback when that address
+        cannot be made. A window given html= has no address, so its print
+        footer carries a data: string.
+
         Why the caller fetches the content itself rather than handing over
         a URL for a fresh window to load: a fresh pywebview window is a
         SEPARATE top-level browsing context, and field testing showed it
@@ -1531,7 +1849,10 @@ class PickerApi:
             import webview
 
             webview.create_window(
-                title or "SlowBooks Pro 2026", html=html, zoomable=True
+                title or "SlowBooks Pro 2026",
+                html=html,
+                zoomable=True,
+                text_select=True,
             )
         except Exception as exc:
             return {"success": False, "error": str(exc)}
@@ -1606,6 +1927,68 @@ class PickerApi:
                 win.destroy()
             except Exception:
                 pass
+    def open_document_url(self, title: str, url: str) -> dict:
+        """Open a print sheet at its one-time address (#823) in a new native
+        window: http://127.0.0.1:<this port>/print/<token>, which the page
+        got from POST /api/print-tokens under its own sign-in.
+
+        open_document_html's window has no address, so the print dialog's
+        footer printed the window's data: URL, a long base64 string, along
+        the bottom of every page (2.31.7 gate, W-123). This window has a
+        real one, short and on localhost, and needs no cookie: the token is
+        the permission, for a minute and one open. Relative links and
+        assets in the sheet resolve against the server as in a browser.
+        Only this server's /print/ addresses are opened here."""
+        prefix = f"http://127.0.0.1:{self._port}/print/"
+        token = str(url or "")[len(prefix) :]
+        if not str(url or "").startswith(prefix) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{16,128}", token
+        ):
+            return {
+                "success": False,
+                "error": "Only a print page of this SlowBooks Pro can be opened here",
+            }
+        try:
+            import webview
+
+            webview.create_window(
+                title or "SlowBooks Pro 2026", url, zoomable=True, text_select=True
+            )
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        return {"success": True}
+
+    def print_document_pdf(self, title: str, base64_data: str) -> dict:
+        """Print a document's PDF, fetched and base64-encoded by the page,
+        through the Mac's print panel (#1030, 2.32.0 gate NEW-255).
+
+        On a Mac a document's Print prints its saved PDF, not the sheet:
+        WebKit ignores ``break-before: avoid`` and ``break-inside: avoid``,
+        so an invoice whose last rows ended near a sheet's foot printed one
+        more sheet carrying only its footer, or nothing, with no rule that
+        could stop it; the PDF, drawn by WeasyPrint, keeps the footer with
+        the block before it. The panel is the same one the sheet's print
+        opened, with orientation, paper size and scale (NEW-209). On Windows
+        and Linux the sheet prints itself as before (Chromium honours the
+        rules), and this answers ``unsupported`` so the page goes on to it."""
+        if sys.platform != "darwin":
+            return {
+                "success": False,
+                "unsupported": True,
+                "error": "The page prints itself on this system",
+            }
+        import base64
+
+        try:
+            data = base64.b64decode(base64_data)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        if data[:5] != b"%PDF-":
+            return {"success": False, "error": "That is not a PDF"}
+        try:
+            mac_print_pdf(data, str(title or ""))
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
         return {"success": True}
 
     def open_external(self, url: str) -> dict:
@@ -1677,41 +2060,17 @@ class PickerApi:
             except OSError:
                 url, api = dest.as_uri(), None
             shown = webview.create_window(
-                title or "SlowBooks Pro 2026", url, js_api=api, zoomable=True
+                title or "SlowBooks Pro 2026",
+                url,
+                js_api=api,
+                zoomable=True,
+                text_select=True,
             )
             if api is not None:
                 api._window = shown
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         return {"success": True, "viewing": True}
-
-    def print_document_pdf(
-        self, title: str, base64_data: str, folder: str = ""
-    ) -> dict:
-        """A Print button (an invoice, a cheque): send the already-fetched
-        PDF to the printer with the Print dialog (_print_pdf). Nothing is
-        kept in the user's folders: the printer needs a file, so a working
-        copy goes in the app's own data folder and is cleared out a day
-        later. Save PDF is what keeps a copy."""
-        import base64
-
-        try:
-            data = base64.b64decode(base64_data)
-            stem = re.sub(r"\.pdf$", "", str(title or ""), flags=re.IGNORECASE)
-            spool = get_data_dir() / "print"
-            spool.mkdir(parents=True, exist_ok=True)
-            cutoff = time.time() - 86400
-            for old in spool.glob("*.pdf"):
-                try:
-                    if old.stat().st_mtime < cutoff:
-                        old.unlink()
-                except OSError:
-                    pass
-            dest = spool / f"{secrets.token_hex(4)}-{_safe_temp_filename(stem, '.pdf')}"
-            dest.write_bytes(data)
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-        return _print_pdf(dest)
 
     def save_document_file(
         self, title: str, base64_data: str, folder: str = ""
@@ -1854,6 +2213,30 @@ class PickerApi:
     def _set_startup_status(self, text: str) -> None:
         self._startup_status = text
 
+    def set_window_title(self, company: str = "") -> dict:
+        """The open company's name in the window's title (W-206); "" puts
+        the plain product name back."""
+        title = window_title_for(company)
+        try:
+            if self._window is not None:
+                self._window.set_title(title)
+        except Exception:
+            return {"success": False}
+        return {"success": True, "title": title}
+
+    def text_size(self) -> dict:
+        """The Text size setting for the company picker (#813). The picker
+        is the launcher's own page, with no origin, so it cannot read the
+        size the company's pages keep in their storage; the pages hand it
+        to the window (set_text_size) and the picker reads it here."""
+        return {"size": load_text_size()}
+
+    def set_text_size(self, size) -> dict:
+        """Keep the Text size for the picker: text_size.js sends it from
+        the company's pages, and the picker's own Ctrl + / Ctrl − send it
+        too. Anything but one of the four sizes is refused."""
+        return {"success": save_text_size(size)}
+
     def startup_status(self) -> dict:
         """What the server is doing while a company opens (#693): the
         picker shows it under the list while open_company is waiting."""
@@ -1862,11 +2245,37 @@ class PickerApi:
     def list_companies(self) -> dict:
         from app.services import company_service
 
+        companies = company_service.manifest_list_companies()
+        # Each company's own logo (2.32.0), for one that turned "Show the
+        # company logo in SlowBooks Pro" on: read from its file as it lies,
+        # never an encrypted one (locked until it is unlocked here).
+        from app.services.company_logo import logo_data_uri_from_file
+
+        for c in companies:
+            path = (
+                None
+                if c.get("missing")
+                else company_service.company_db_path(c.get("file") or "")
+            )
+            logo = logo_data_uri_from_file(path) if path is not None else ""
+            if logo:
+                c["logo"] = logo
         return {
-            "companies": company_service.manifest_list_companies(),
+            "companies": companies,
             "last_opened": company_service.get_last_opened(),
             "auto_open": self._auto_open,
         }
+
+    def remove_from_list(self, filename: str) -> dict:
+        """Take a company whose file is missing off the list (#1054): the
+        list's entry only, never a file; a company whose file is there is
+        refused with a sentence."""
+        from app.services import company_service
+
+        try:
+            return company_service.remove_missing_from_list(str(filename or ""))
+        except Exception as exc:  # surfaced in the picker, not a traceback
+            return {"success": False, "error": str(exc)}
 
     def create_company(self, name: str) -> dict:
         from app.services import company_service
@@ -1901,6 +2310,10 @@ class PickerApi:
             time.sleep(0.15)
             try:
                 if window is not None:
+                    try:
+                        window.set_title(WINDOW_TITLE)  # no company open (W-206)
+                    except Exception:
+                        pass
                     window.load_html(PICKER_HTML)
             except Exception:
                 pass  # the picker is a convenience; the app is still running
@@ -2456,6 +2869,55 @@ def _announce_serve_lan(port: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Text size for the company picker (#813)
+# ---------------------------------------------------------------------------
+# The company's pages keep Text size in their own storage (text_size.js);
+# the picker, loaded as HTML with no origin, can't read it, so the pages
+# hand it to the window and it is kept beside the window's geometry.
+
+TEXT_SIZE_FILE = "text-size.json"
+TEXT_SIZES = (100, 115, 125, 150)
+
+
+def text_size_path() -> Path:
+    return get_data_dir() / TEXT_SIZE_FILE
+
+
+def load_text_size(path: Path | None = None) -> int:
+    """The kept size, or 100 when there is none or it is not one of the
+    four."""
+    path = path or text_size_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 100
+    size = raw.get("size") if isinstance(raw, dict) else None
+    if isinstance(size, bool) or size not in TEXT_SIZES:
+        return 100
+    return int(size)
+
+
+def save_text_size(size, path: Path | None = None) -> bool:
+    """Keep one of the four sizes. Never raises: the picker at 100% is no
+    reason for an error."""
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        return False
+    if size not in TEXT_SIZES:
+        return False
+    path = path or text_size_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"size": size}), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Window geometry (#681): the company window opens where it was closed
 # ---------------------------------------------------------------------------
 
@@ -2886,6 +3348,13 @@ def _track_window_geometry(window, tracker: WindowGeometryTracker, path: Path):
 
 
 def run_window(port: int, log_fh=None) -> int:
+    # Before anything loads pywebview's .NET backend (listing the screens
+    # below does): a portable copy extracted from a downloaded .zip.
+    # Never stops the start: on any failure the message below still applies.
+    try:
+        unblock_portable_copy()
+    except Exception as exc:
+        print(f"Could not check the download mark: {exc!r}")
     try:
         import webview
     except ImportError:
@@ -2936,7 +3405,7 @@ def run_window(port: int, log_fh=None) -> int:
     geometry = restore_window_geometry(load_window_geometry(geometry_path), placement)
     api = PickerApi(port, log_fh)
     api._window = webview.create_window(
-        "SlowBooks Pro 2026",
+        WINDOW_TITLE,
         html=PICKER_HTML,
         js_api=api,
         width=geometry["width"],
@@ -2946,6 +3415,12 @@ def run_window(port: int, log_fh=None) -> int:
         maximized=geometry["maximized"],
         min_size=MIN_WINDOW_SIZE,
         zoomable=True,
+        # pywebview's default (False) puts body { user-select: none } on every
+        # page, so no figure, name or sentence could be selected or copied
+        # (W-209); never chosen, only never changed. The app's own CSS keeps
+        # the chrome (sidebar, top bar, buttons, headings of columns) from
+        # selecting instead (style.css, "What can be selected").
+        text_select=True,
     )
     # the page windows close with the main one (open_app_window)
     try:
@@ -2976,6 +3451,7 @@ def run_window(port: int, log_fh=None) -> int:
         # see the comment above where storage_dir is created.
         install_mac_window_menu()
         install_mac_print_panel()
+        install_mac_window_menu()
         webview.start(gui=gui, private_mode=False, storage_path=str(storage_dir))
         # Clean exit: save again in case the closing event never fired.
         save_window_geometry(geometry_tracker.geometry(), geometry_path)
@@ -2990,6 +3466,14 @@ def run_window(port: int, log_fh=None) -> int:
                 f"{exc!r}; the window position was saved."
             )
             return 0
+        if FROZEN and sys.platform == "win32" and _still_marked():
+            msg = (
+                f"Could not open the native window: {exc}\n\n"
+                f"{_blocked_download_message()}"
+            )
+            print(msg)
+            _show_error_box(msg)
+            return 1
         if sys.platform == "win32":
             guidance = (
                 "This usually means the Microsoft WebView2 runtime is missing "
@@ -3077,6 +3561,13 @@ def _migrate_other_companies(started: str, output=None) -> list[str]:
                 )
                 skipped.append(filename)
                 continue
+        from app.services import migration_floor
+
+        refused = migration_floor.file_refusal(db_path, key)
+        if refused:  # from before 2.29.0 (#769) or a newer build's (W-186)
+            print(f"WARNING: {filename} is not served. {refused}")
+            skipped.append(filename)
+            continue
         try:
             migrate("sqlite:///" + db_path.as_posix(), output=output, key=key)
         except Exception as exc:  # one company must not stop the others
@@ -3367,6 +3858,20 @@ def _serve() -> int:
     return 0
 
 
+def _smoke_build_identity() -> bool:
+    """Print ``smoke: version <version>+<sha>``. A frozen bundle with no
+    commit baked in fails: two builds of one release could not be told
+    apart in the field (#816). A source run may have none."""
+    from app import build_info
+
+    sha = build_info.build_sha()
+    print(f"smoke: version {build_info.version_string(sha=sha or '')}")
+    if getattr(sys, "frozen", False) and not sha:
+        print("smoke: FAIL the bundle carries no build commit (app/BUILD_SHA)")
+        return False
+    return True
+
+
 def run_smoke_test(port: int = 3999) -> int:
     """Headless self-test for CI: prove the frozen bundle can prepare an
     environment, create + migrate a company database, serve the app, and —
@@ -3384,6 +3889,13 @@ def run_smoke_test(port: int = 3999) -> int:
 
     prepare_env()
     os.environ["SLOWBOOKS_DATA_DIR"] = str(get_data_dir())
+
+    # Build identity (#816): the workflows read this line and refuse a bundle
+    # that does not say which commit it is; About and Contact support show
+    # the same string.
+    if not _smoke_build_identity():
+        return 1
+
     from app.services import company_service
 
     print("smoke: creating company...")
@@ -3470,6 +3982,16 @@ def run_smoke_test(port: int = 3999) -> int:
         print("smoke: FAIL the encrypted scratch file did not read back")
         return 1
 
+    # NEW-265: outbound HTTPS with Python's default context (the relay, the
+    # currency rate) finds certificate authorities in the bundle
+    if sys.platform == "darwin":
+        from app.tls_trust import default_context_has_cas
+
+        print(f"smoke: SSL_CERT_FILE={os.environ.get('SSL_CERT_FILE', '')}")
+        if not default_context_has_cas():
+            print("smoke: FAIL a default TLS context loads no certificate authority")
+            return 1
+
     print("smoke: PASS")
     return 0
 
@@ -3519,18 +4041,44 @@ def _repair_schema(argv) -> int:
     return 0 if result.ok else 1
 
 
-def install_mac_window_menu() -> bool:
-    """On a Mac, give the menu bar a Window menu (John's build), as every Mac
-    program has: Minimize (⌘M), Zoom, Bring All to Front, and below them
-    every open window by its title — the main window and each page opened
-    in a window of its own (open_app_window) — to switch between them, the
-    one in front ticked. macOS fills that list itself once the menu is the
-    application's windows menu, and ⌘` steps through the windows.
+# The Mac app's Window menu (#813): pywebview's menu bar has the app menu,
+# View and Edit, and no Window menu, so there was no Minimize and no ⌘M.
+# What a Mac app's Window menu offers, as (title, AppKit action, key);
+# None is a separator.
+MAC_WINDOW_MENU = (
+    ("Minimize", "performMiniaturize:", "m"),
+    ("Zoom", "performZoom:", ""),
+    None,
+    ("Bring All to Front", "arrangeInFront:", ""),
+)
 
-    pywebview builds the menu bar in ``BrowserView._recreate_menus`` (on
-    start and when another window comes in front), with no Window menu; this
-    wraps that one function to add it. Anything unexpected keeps pywebview's
-    menu bar as it was. Returns whether it was installed."""
+
+def _add_mac_window_menu(AppKit, main_menu, app) -> None:
+    """Append the Window menu to a main menu that has none, and make it the
+    app's windows menu (AppKit lists the open windows under it)."""
+    for i in range(main_menu.numberOfItems()):
+        if main_menu.itemAtIndex_(i).title() == "Window":
+            return
+    menu = AppKit.NSMenu.alloc().initWithTitle_("Window")
+    for entry in MAC_WINDOW_MENU:
+        if entry is None:
+            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        else:
+            menu.addItemWithTitle_action_keyEquivalent_(*entry)
+    holder = AppKit.NSMenuItem.alloc().init()
+    holder.setTitle_("Window")
+    holder.setSubmenu_(menu)
+    main_menu.addItem_(holder)
+    app.setWindowsMenu_(menu)
+
+
+def install_mac_window_menu() -> bool:
+    """On a Mac, add a Window menu (Minimize ⌘M, Zoom, Bring All to Front)
+    to the menu bar pywebview builds. pywebview rebuilds the bar when the
+    window opens and when a window with its own menu takes the focus, so
+    the menu is added each time it is built. pywebview 6.2's own menu items
+    carry no key equivalent, so ⌘M is set here. Anything unexpected leaves
+    pywebview's bar as it was. Returns whether it was installed."""
     if sys.platform != "darwin":
         return False
     try:
@@ -3538,31 +4086,18 @@ def install_mac_window_menu() -> bool:
         from webview.platforms.cocoa import BrowserView
     except Exception:
         return False
-    if getattr(BrowserView._recreate_menus, "_slowbooks", False):
+    original = getattr(BrowserView, "_recreate_menus", None)
+    if original is None:
+        return False
+    if getattr(original, "_slowbooks", False):
         return True
-    original = BrowserView._recreate_menus
 
     def recreate(self, user_menu):
         main_menu = original(self, user_menu)
         try:
-            window_menu = AppKit.NSMenu.alloc().initWithTitle_("Window")
-            window_menu.addItemWithTitle_action_keyEquivalent_(
-                "Minimize", "performMiniaturize:", "m"
-            )
-            window_menu.addItemWithTitle_action_keyEquivalent_(
-                "Zoom", "performZoom:", ""
-            )
-            window_menu.addItem_(AppKit.NSMenuItem.separatorItem())
-            window_menu.addItemWithTitle_action_keyEquivalent_(
-                "Bring All to Front", "arrangeInFront:", ""
-            )
-            item = AppKit.NSMenuItem.alloc().init()
-            item.setTitle_("Window")
-            item.setSubmenu_(window_menu)
-            main_menu.addItem_(item)
-            AppKit.NSApplication.sharedApplication().setWindowsMenu_(window_menu)
-        except Exception as exc:  # the menu bar stays as pywebview made it
-            print(f"Window menu not added: {exc}")
+            _add_mac_window_menu(AppKit, main_menu, BrowserView.app)
+        except Exception:
+            pass  # the bar pywebview built still works
         return main_menu
 
     recreate._slowbooks = True
@@ -3652,6 +4187,63 @@ def install_mac_print_panel() -> bool:
     return True
 
 
+def _pdf_is_landscape(document, quartz) -> bool:
+    """Whether a PDFKit document's first page is wider than tall. Anything
+    unexpected reads as portrait, the panel's own start."""
+    try:
+        page = document.pageAtIndex_(0)
+        size = page.boundsForBox_(quartz.kPDFDisplayBoxMediaBox).size
+        return size.width > size.height
+    except Exception:
+        return False
+
+
+def mac_print_pdf(data: bytes, title: str) -> None:
+    """Queue a PDF for the Mac's print panel (#1030): PDFKit draws its pages
+    as they are, at their own size (#1040: scaled down to the printer's
+    imageable area a letter page printed at about 96%, which would also
+    move a pre-printed deposit slip's figures; every document keeps half an
+    inch or more of margin), and the panel offers orientation, paper size and scale
+    as the sheet's print does (install_mac_print_panel). AppKit works on
+    the main thread alone and a js_api call arrives on another, so the
+    panel is queued for the main thread and this returns at once; whatever
+    goes wrong there is written to the launcher's output, never raised
+    into pywebview's bridge thread."""
+    import AppKit
+    import Foundation
+    import Quartz
+    from PyObjCTools import AppHelper
+
+    def run():
+        try:
+            nsdata = Foundation.NSData.dataWithBytes_length_(data, len(data))
+            document = Quartz.PDFDocument.alloc().initWithData_(nsdata)
+            if document is None:
+                raise ValueError("PDFKit could not read the PDF")
+            info = AppKit.NSPrintInfo.sharedPrintInfo().copy()
+            # A landscape PDF (Profit & Loss by month) opens the panel on
+            # Landscape (#1044): the shared print info is portrait, and
+            # autoRotate only turned the page sideways on a portrait sheet.
+            if _pdf_is_landscape(document, Quartz):
+                info.setOrientation_(AppKit.NSPaperOrientationLandscape)
+            operation = document.printOperationForPrintInfo_scalingMode_autoRotate_(
+                info, Quartz.kPDFPrintPageScaleNone, True
+            )
+            operation.setJobTitle_(title or "SlowBooks Pro 2026")
+            panel = operation.printPanel()
+            panel.setOptions_(
+                panel.options()
+                | AppKit.NSPrintPanelShowsOrientation
+                | AppKit.NSPrintPanelShowsPaperSize
+                | AppKit.NSPrintPanelShowsScaling
+            )
+            operation.runOperation()
+        except Exception as exc:
+            print(f"Could not print the PDF: {exc}")
+
+    AppHelper.callAfter(run)
+
+
 def main() -> int:
     # Make every stdio write total BEFORE argparse can print anything.
     # A frozen console=False build launched with redirected stdio (any
@@ -3675,6 +4267,17 @@ def main() -> int:
                 _stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, OSError, ValueError):
                 pass  # not a TextIOWrapper (test harness, log redirect)
+
+    # Before anything can make an HTTPS connection (the relay's line, the
+    # currency rate): the frozen macOS build's OpenSSL looks for its CAs in
+    # the CI builder's folder; point it at the bundled certifi file instead
+    # (NEW-265). The server child inherits the variable.
+    try:
+        from app.tls_trust import use_bundled_ca_if_needed
+
+        use_bundled_ca_if_needed()
+    except ImportError:
+        pass  # a source run from elsewhere imports app later, after its path
 
     # Not a user flag — the frozen server child (see start_server) and
     # argparse must never meet, so handle it before parsing.
@@ -3771,12 +4374,15 @@ def main() -> int:
             log_fh = None  # best effort; proceed without file logging
 
     try:
-        prepare_env()
+        prepare_env(
+            server_edition=bool(args.serve_lan)
+            and (args.bind or "0.0.0.0") != "127.0.0.1"
+        )
         # Pin the data dir for this process and every child (uvicorn,
         # alembic), so the app's company_service resolves the same
         # location.
         os.environ["SLOWBOOKS_DATA_DIR"] = str(get_data_dir())
-        os.environ.setdefault("SLOWBOOKS_ENV_FILE", str(env_file()))
+        _name_env_file()
         if FROZEN:
             # app.config bakes DATABASE_URL into a constant at import time
             # and app.database builds its engine from it. This launcher

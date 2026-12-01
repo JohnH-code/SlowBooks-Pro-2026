@@ -12,7 +12,7 @@ internal hardening notes see
 
 | Component | Technology |
 |-----------|-----------|
-| Backend | Python 3.13 + FastAPI (89 routers, 735 API operations on 588 paths in 2.31.4) |
+| Backend | Python 3.13 + FastAPI (98 routers, 887 API operations on 726 paths in 2.32.0) |
 | Database | SQLite company files (desktop, Server Edition) or PostgreSQL 17 + SQLAlchemy 2.0 |
 | Migrations | Alembic; every table and column change needs one (see below) |
 | Frontend | Vanilla HTML/CSS/JS (no framework) + self-hosted Chart.js 4.4.6 for analytics |
@@ -147,6 +147,17 @@ SlowBooks-Pro-2026/
   thirty minutes (#770). The chain as a whole, every migration walking
   back over the earlier ones and forward again, is proven once per run
   by `tests/test_migration_chain_770.py`.
+- **The migration floor** (#769) — `MIGRATION_FLOOR` in
+  `app/services/migration_floor.py` is 2.29.0's head, `c4e5d6f7a8b9`.
+  A company file below it is not migrated: `migrations/env.py` refuses
+  it before the first step runs, with the sentence that sends it to
+  2.31.14. The migrations before the floor stay in the repo, and a
+  fresh database (no `alembic_version`) is still built through them, but
+  the suite no longer walks them: the chain test walks down to the floor
+  and up again, an own-step walk starts at the floor or later, and the
+  walk cache never starts a walk from a kept file below it. A test that
+  needs a file from before the floor stamps one (see
+  `tests/test_migration_floor_769.py`); it does not walk one up.
 - **New Pydantic shape** — `app/schemas/<domain>.py`. **Beware the
   `date: date` field-shadows-type collision** — see
   [CONTRIBUTING.md → Schema conventions](../CONTRIBUTING.md#-the-date-date-field-name-shadows-the-type-collision).
@@ -170,7 +181,10 @@ pytest -k "audit or portal"  # subset by keyword
 ```
 
 The browser tests need Playwright's Chromium (`playwright install
-chromium`) and skip without it; the PostgreSQL-only tests run when
+chromium`) and skip without it; CI runs them in its "Browser tests" job
+(Playwright 1.60.0), and splits the suite into shards of whole files
+(`scripts/ci_shards.py`, which also refreshes the measured durations the
+split balances on). The PostgreSQL-only tests run when
 `SLOWBOOKS_TEST_POSTGRES_URL` names a database. To run the app while you
 work: `cp .env.example .env`, set `APP_DEBUG=true`, `APP_HOST=127.0.0.1` and
 a `PAYROLL_ENCRYPTION_SECRET`, then `python run.py` and open

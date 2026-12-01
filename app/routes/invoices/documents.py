@@ -13,7 +13,7 @@ from app.models.invoices import Invoice
 from app.services.pdf_service import generate_invoice_pdf, render_invoice_html
 from app.services.settings_service import get_all_settings as get_settings
 from app.services.request_utils import content_disposition
-from app.services.terminology import terms_for
+from app.services.terminology import AsWritten, terms_for
 from app.services.donor_documents import invoice_doc_kind
 
 from app.routes.invoices._router import router
@@ -144,7 +144,8 @@ def email_invoice(
     if rejected:
         raise HTTPException(
             status_code=400,
-            detail="Not an email address: " + ", ".join(rejected[:5]) + ".",
+            # what was typed, shown as it was typed
+            detail=AsWritten("Not an email address: " + ", ".join(rejected[:5]) + "."),
         )
     # The caps count the always-copy settings too: forty-nine typed plus two
     # in Settings is fifty-one, refused here in the limit's own words rather
@@ -156,6 +157,9 @@ def email_invoice(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     company = get_settings(db)
+    # read by the failure log below even when the PDF fails first (a local
+    # template refused, #1235), before the subject is worked out
+    subject = None
     try:
         from app.services.email_service import send_email, render_invoice_email_parts
         from app.models.email_log import EmailLog
@@ -202,19 +206,19 @@ def email_invoice(
         # It returns False rather than raising when SMTP is unconfigured or
         # the send fails; reporting "sent" regardless would be a lie.
         if not sent:
-            from app.routes._roles import is_admin
-            from app.services.email_errors import where_to_see_why
+            from app.routes._roles import reads_mail_server_words
+            from app.services.email_errors import send_failed_detail
 
-            admin = is_admin(request)
-            detail = "Email could not be sent. " + (
-                "Check the SMTP settings under Settings → Email (SMTP). "
-                if admin
-                else ""
-            )
             raise HTTPException(
-                status_code=502, detail=detail + where_to_see_why(admin)
+                status_code=502,
+                detail=send_failed_detail(
+                    db, "invoice", inv.id, reads_mail_server_words(request)
+                ),
             )
-        return {"status": "sent"}
+        from app.services.email_errors import sent_answer
+
+        # with a note when the server refused a copy
+        return sent_answer(db, "invoice", inv.id)
     except HTTPException:
         raise
     except Exception as e:
@@ -222,8 +226,16 @@ def email_invoice(
         # has no EmailLog row yet; write one, with the same sanitised text
         # the response gets — SMTP and provider errors carry hostnames.
         from app.models.email_log import EmailLog
+        from app.services.email_errors import stored_text
+        from app.services.local_templates import LocalTemplateError
         from app.services.safe_errors import safe_message
 
+        if isinstance(e, LocalTemplateError):
+            # safe_message logs only the sentence; the path and the error
+            # behind a refused local template (#1235) belong in the log
+            import logging
+
+            logging.getLogger(__name__).warning("%s", e, exc_info=True)
         message = safe_message(e, "invoice email")
         log = EmailLog(
             entity_type="invoice",
@@ -233,7 +245,7 @@ def email_invoice(
             bcc=", ".join(clean_addresses(data.bcc)) or None,
             subject=subject,
             status="failed",
-            error_message=message,
+            error_message=stored_text(message),
         )
         db.add(log)
         db.commit()

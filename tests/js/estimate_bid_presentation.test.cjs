@@ -35,8 +35,12 @@ function estimatesContext(construction) {
         ItemQuickAdd: { options: () => '' },
         TaxDefault: { checked: () => '' },
         SalesLines: { rate: (v) => '$' + v, cents: salesLinesCents() },
+        // a saved estimate's Attachments panel (#881) is invoices.js's
+        InvoicesPage: { attachmentsPanelHtml: () => '', loadAttachments() {} },
     };
     vm.createContext(context);
+    // the tortoise helper the forms' teaching text sits behind (#977)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/hint.js'), 'utf8'), context);
     vm.runInContext(
         fs.readFileSync(path.join(__dirname, '../../app/static/js/utils.js'), 'utf8') +
             '\nthis.CostCodes = CostCodes; this.CostTypes = CostTypes; this.TradePackages = TradePackages;',

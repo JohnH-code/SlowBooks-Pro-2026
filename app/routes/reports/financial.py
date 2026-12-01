@@ -10,6 +10,7 @@ from app.database import get_db
 from app.models.accounts import Account, AccountType, DetailType
 from app.models.transactions import Transaction, TransactionLine
 from app.routes.reports._router import router
+from app.schemas.common import BIGINT_MAX, BIGINT_MIN
 from app.services import cash_basis
 from app.services.fiscal_year import fiscal_year_start
 from app.services.account_label import account_label
@@ -26,7 +27,7 @@ from app.services.statement_layout import (
     mark_bs_lines,
     family_rows,
 )
-from app.services.terminology import Terms, terms_from_db
+from app.services.terminology import Terms, said, terms_from_db
 
 # Debit-normal account types. For these, natural balance = debit - credit.
 # For the rest (liability, equity, income), natural balance = credit - debit.
@@ -268,7 +269,12 @@ def profit_loss(
     # after db, and a plain None by default: other routes call this
     # directly, with db as the third argument
     class_id: Annotated[
-        Optional[int], Query(description="Only this class's lines (#213); omit for all")
+        Optional[int],
+        Query(
+            description="Only this class's lines (#213); omit for all",
+            ge=BIGINT_MIN,
+            le=BIGINT_MAX,
+        ),
     ] = None,
     sort: str = _SORT_QUERY,
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
@@ -1092,13 +1098,17 @@ def _bs_layout(db, data: dict, chart: dict) -> dict:
 def general_ledger(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    account_id: int = Query(default=None),
+    account_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     # after db, and a plain None by default: the csv and pdf routes call
     # this directly with db as the fourth argument
     class_id: Annotated[
         Optional[int],
-        Query(description="Only this class's lines (#236); omit for all"),
+        Query(
+            description="Only this class's lines (#236); omit for all",
+            ge=BIGINT_MIN,
+            le=BIGINT_MAX,
+        ),
     ] = None,
     basis: str = _BASIS_QUERY,
 ):
@@ -1251,6 +1261,8 @@ def account_transactions(
     account_id: int = Query(
         default=None,
         description="Account to drill into; or section / family for several",
+        ge=BIGINT_MIN,
+        le=BIGINT_MAX,
     ),
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
@@ -1258,11 +1270,20 @@ def account_transactions(
     # after db, and a plain None by default: other routes call this
     # directly, with db as the third argument
     class_id: Annotated[
-        Optional[int], Query(description="Only this class's lines (#213); omit for all")
+        Optional[int],
+        Query(
+            description="Only this class's lines (#213); omit for all",
+            ge=BIGINT_MIN,
+            le=BIGINT_MAX,
+        ),
     ] = None,
     job_id: Annotated[
         Optional[int],
-        Query(description="Only this job's lines (#242); 0 for the lines with no job"),
+        Query(
+            description="Only this job's lines (#242); 0 for the lines with no job",
+            ge=BIGINT_MIN,
+            le=BIGINT_MAX,
+        ),
     ] = None,
     section: Annotated[
         Optional[str],
@@ -1274,7 +1295,11 @@ def account_transactions(
     ] = None,
     family: Annotated[
         Optional[int],
-        Query(description="A parent account and its sub-accounts (#479)"),
+        Query(
+            description="A parent account and its sub-accounts (#479)",
+            ge=BIGINT_MIN,
+            le=BIGINT_MAX,
+        ),
     ] = None,
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
@@ -1456,6 +1481,32 @@ def first_date(db: Session = Depends(get_db)):
     return {"first_date": first.isoformat() if first else None}
 
 
+# The Trial Balance's end date under the Balance Sheet's name (#806): a
+# client that sends as_of_date, as it would to the Balance Sheet, gets the
+# trial balance as of that day rather than as of today.
+_TB_AS_OF = Query(
+    default=None,
+    description=(
+        "The same as end_date (the Balance Sheet's name for it); when both "
+        "are sent they must be the same day"
+    ),
+)
+
+
+def _tb_end_date(end_date, as_of_date):
+    end_date = end_date if isinstance(end_date, date) else None
+    as_of_date = as_of_date if isinstance(as_of_date, date) else None
+    if end_date and as_of_date and end_date != as_of_date:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The end date and the as-of date are different days. "
+                "Send one of them, or the same day in both."
+            ),
+        )
+    return end_date or as_of_date
+
+
 @router.get("/trial-balance")
 def trial_balance(
     start_date: date = Query(default=None),
@@ -1464,6 +1515,7 @@ def trial_balance(
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
     hide_zero: bool = _HIDE_ZERO,
+    as_of_date: date = _TB_AS_OF,
 ):
     """Trial Balance as QuickBooks reads it: asset, liability and equity
     accounts at their balance as of the end date (one debit or credit
@@ -1474,10 +1526,12 @@ def trial_balance(
     `hide_zero` (#625) leaves out a row with nothing in either column (a
     balance-sheet account that stands at zero); a P&L account whose debits
     and credits offset keeps both figures, so each column still adds up to
-    its total."""
+    its total. `as_of_date` (#806) is the end date under the Balance Sheet's
+    name: either may be sent; when both are, they must be the same day."""
     basis = cash_basis.resolve_basis(db, basis if isinstance(basis, str) else None)
     exclude_adjusting = _flag(exclude_adjusting)
     hide_zero = _flag(hide_zero)
+    end_date = _tb_end_date(end_date, as_of_date)
     if not end_date:
         end_date = date.today()
     if not start_date:
@@ -1660,7 +1714,7 @@ def _ids_param(values, name: str) -> Optional[set[int]]:
                 continue
             if not part.lstrip("-").isdigit():
                 raise HTTPException(
-                    status_code=400, detail=f"{name}: {part!r} is not an id"
+                    status_code=400, detail=said("{}: {!r} is not an id", name, part)
                 )
             out.add(int(part))
     return out or None
@@ -1986,7 +2040,8 @@ def profit_loss_by_job(
         ),
     ] = None,
     customer_id: Annotated[
-        Optional[int], Query(description="Only this customer's jobs")
+        Optional[int],
+        Query(description="Only this customer's jobs", ge=BIGINT_MIN, le=BIGINT_MAX),
     ] = None,
     show: Annotated[
         str, Query(description="all (inactive jobs too) or active")
@@ -2108,7 +2163,7 @@ def profit_loss_by_job_pdf(
     end_date: date = Query(default=None),
     db: Session = Depends(get_db),
     job_ids: Optional[list[str]] = Query(default=None),
-    customer_id: Optional[int] = None,
+    customer_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     show: str = "all",
     include_empty: bool = False,
     basis: str = _BASIS_QUERY,
@@ -2131,7 +2186,7 @@ def profit_loss_by_job_csv_route(
     end_date: date = Query(default=None),
     db: Session = Depends(get_db),
     job_ids: Optional[list[str]] = Query(default=None),
-    customer_id: Optional[int] = None,
+    customer_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     show: str = "all",
     include_empty: bool = False,
     layout: str = Query(default="wide"),
@@ -2167,7 +2222,7 @@ def _contracts_as_of(db: Session, rows: list[dict], end_date: date) -> None:
 def job_profitability_report(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    customer_id: int = Query(default=None),
+    customer_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     basis: str = _BASIS_QUERY,
 ):
@@ -2728,7 +2783,7 @@ def _pl_filename(data: dict, t, ext: str, by: str | None = None) -> str:
 def profit_loss_pdf(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    class_id: Optional[int] = Query(default=None),
+    class_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     sort: str = _SORT_QUERY,
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
@@ -2842,6 +2897,7 @@ def trial_balance_pdf(
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
     hide_zero: bool = _HIDE_ZERO,
+    as_of_date: date = _TB_AS_OF,
 ):
     data = trial_balance(
         start_date,
@@ -2850,6 +2906,7 @@ def trial_balance_pdf(
         exclude_adjusting=exclude_adjusting,
         basis=basis,
         hide_zero=hide_zero,
+        as_of_date=as_of_date,
     )
     return _pdf_response(
         [_tb_section(data)],
@@ -2867,6 +2924,7 @@ def trial_balance_csv_route(
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
     hide_zero: bool = _HIDE_ZERO,
+    as_of_date: date = _TB_AS_OF,
 ):
     from app.services.ledger_exports import trial_balance_csv
 
@@ -2877,6 +2935,7 @@ def trial_balance_csv_route(
         exclude_adjusting=exclude_adjusting,
         basis=basis,
         hide_zero=hide_zero,
+        as_of_date=as_of_date,
     )
     return _csv_download(
         trial_balance_csv(data, _company_name(db)),
@@ -2889,8 +2948,8 @@ def trial_balance_csv_route(
 def general_ledger_pdf(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    account_id: int = Query(default=None),
-    class_id: int = Query(default=None),
+    account_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
+    class_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     basis: str = _BASIS_QUERY,
 ):
@@ -2909,8 +2968,8 @@ def general_ledger_csv_route(
     request: Request,
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    account_id: int = Query(default=None),
-    class_id: int = Query(default=None),
+    account_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
+    class_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     basis: str = _BASIS_QUERY,
 ):
@@ -3079,14 +3138,14 @@ def _drill_data(
 @router.get("/account-transactions/csv")
 def account_transactions_csv_route(
     request: Request,
-    account_id: int = Query(default=None),
+    account_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    class_id: Optional[int] = Query(default=None),
-    job_id: Optional[int] = Query(default=None),
+    class_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
+    job_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     section: Optional[str] = Query(default=None),
-    family: Optional[int] = Query(default=None),
+    family: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
 ):
@@ -3116,14 +3175,14 @@ def account_transactions_csv_route(
 
 @router.get("/account-transactions/pdf")
 def account_transactions_pdf_route(
-    account_id: int = Query(default=None),
+    account_id: int = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    class_id: Optional[int] = Query(default=None),
-    job_id: Optional[int] = Query(default=None),
+    class_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
+    job_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     section: Optional[str] = Query(default=None),
-    family: Optional[int] = Query(default=None),
+    family: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,
     basis: str = _BASIS_QUERY,
 ):
@@ -3155,7 +3214,7 @@ def profit_loss_csv_route(
     request: Request,
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
-    class_id: Optional[int] = Query(default=None),
+    class_id: Optional[int] = Query(default=None, ge=BIGINT_MIN, le=BIGINT_MAX),
     db: Session = Depends(get_db),
     sort: str = _SORT_QUERY,
     exclude_adjusting: bool = _EXCLUDE_ADJUSTING,

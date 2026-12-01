@@ -2,8 +2,8 @@ from datetime import date as dt_date, datetime
 from decimal import Decimal
 from typing import Annotated, List, Optional
 
-from pydantic import BaseModel, Field, field_validator
-from app.schemas.common import MAX_PERCENT, StrictModel, choice_error
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
+from app.schemas.common import MAX_PERCENT, StrictModel, choice_error, whole_cents
 
 from app.models.jobs import (
     CONTRACT_TYPES,
@@ -50,6 +50,25 @@ class JobCreate(StrictModel):
     end_date: Optional[dt_date] = None
     contract_amount: Optional[Money] = None
     notes: Optional[str] = None
+    # "Sales tax: charged" (true) or "exempt" (false), #864; left out,
+    # charged. Exempt needs the certificate below.
+    is_taxable: Optional[bool] = Field(
+        None,
+        description="Sales tax charged on the job's sales (true, the default) "
+        "or the job exempt (false). Exempt needs the certificate's number, "
+        "state and kind; new documents and new schedule-of-values lines for "
+        "the job start untaxed.",
+    )
+    exempt_certificate_number: Optional[str] = Field(None, max_length=50)
+    exempt_certificate_state: Optional[str] = Field(
+        None, max_length=20, description="The state or jurisdiction."
+    )
+    exempt_certificate_kind: Optional[str] = Field(
+        None,
+        max_length=20,
+        description="public_entity, nonprofit, resale or other.",
+    )
+    exempt_certificate_expires: Optional[dt_date] = None
 
     _name = field_validator("name")(_clean_name)
     _status = field_validator("status")(_check_status)
@@ -69,6 +88,13 @@ class JobUpdate(StrictModel):
     contract_amount: Optional[Money] = None
     notes: Optional[str] = None
     is_active: Optional[bool] = None
+    # Changing it changes the job's new documents only (#864); back to
+    # charged clears the certificate.
+    is_taxable: Optional[bool] = None
+    exempt_certificate_number: Optional[str] = Field(None, max_length=50)
+    exempt_certificate_state: Optional[str] = Field(None, max_length=20)
+    exempt_certificate_kind: Optional[str] = Field(None, max_length=20)
+    exempt_certificate_expires: Optional[dt_date] = None
 
     @field_validator("name")
     @classmethod
@@ -95,6 +121,11 @@ class JobResponse(BaseModel):
     contract_amount: Optional[Decimal] = None
     notes: Optional[str] = None
     is_active: bool
+    is_taxable: bool = True
+    exempt_certificate_number: Optional[str] = None
+    exempt_certificate_state: Optional[str] = None
+    exempt_certificate_kind: Optional[str] = None
+    exempt_certificate_expires: Optional[dt_date] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -219,7 +250,13 @@ class SovLineIn(StrictModel):
     kind: str = "work"
     # A scheduled value may be negative — a deduct alternate carried onto the
     # schedule reduces the contract sum (#551 allows a deduct alternate).
-    scheduled_value: SignedMoney = Decimal("0")
+    # It is in whole cents: 33.335 and 66.665 were rounded to 33.34 and
+    # 66.67, and a 100.00 contract came to 100.01 with a -0.01 balance
+    # (2.30.0 gate, #813); refused in a sentence, as a line's figures are
+    # since #782.
+    scheduled_value: Annotated[
+        SignedMoney, BeforeValidator(whole_cents("A scheduled value"))
+    ] = Decimal("0")
 
     @field_validator("kind")
     @classmethod

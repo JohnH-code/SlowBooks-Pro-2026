@@ -165,6 +165,40 @@ already in it keeps it: the deposit still opens, prints and edits, and the
 payment's edit still offers its own account. A blank Deposit To still
 posts to Undeposited Funds.
 
+**Customer deposits and retainers** (#1237), in the same section, is for
+money a customer paid ahead and you hold in a liability account, such as
+Retainer Payable. It is empty, and changes nothing, until an administrator
+ticks an account; only active liability accounts that are no bank or credit
+card account, no control account (Accounts Payable, Sales Tax Payable and
+the like), no construction account the app posts to on its own (Retainage
+Payable, the two WIP liabilities and Use Tax Payable) and no payroll account
+(the 2300 to 2390 payroll liabilities, and any account Settings → Payroll and
+checks → Payroll Accounts posts to) can be ticked. Customer Deposits cannot be
+ticked either: a job's deposits post there and are applied on the pay
+application, so a payment from it here would apply the same money twice. A
+payroll account cannot be chosen for an account ticked here, and an account
+cannot be ticked here and chosen for payroll in the same save. A ticked account appears in Deposit To on Receive
+Payment only, below the bank accounts, in a group of its own, "Apply a
+customer deposit or retainer (no money moves)". A payment into it applies the money
+held to the customer's invoices: it debits the liability and credits A/R, no
+money moves, and it never waits in Undeposited Funds. Such a payment must be
+applied to invoices in full, and the form asks before applying more than the
+account holds; the API refuses both the same way on `POST /api/payments` and
+on an edit (`POST /api/payments/{id}/replace`), and `allow_overdraw` applies
+more than the account holds. Batch Payments, the importers and the bank feed
+are not checked, and a sales receipt deposited to a ticked account posts as
+it always has. An account ticked
+here and later changed so it no longer qualifies (made a bank or credit card
+account, made inactive, or renamed onto a construction account) is shown as
+"(unavailable)", is not offered in Deposit To and takes deposits as any such
+account does; it does not stop the rest of Settings saving, and unticking it
+takes it off the list.
+Editing any payment keeps its own Deposit To and Method, whether or not the
+account is ticked here or is a bank account at all. An edit that keeps a
+ticked account may not leave more unapplied than the payment had, and asks
+before taking more than the account holds once it takes more than the payment
+did, so a payment saved before the account was ticked can still be corrected.
+
 Above the register, **From**, **To** and **Class** narrow what it shows. A
 From date adds a *Balance brought forward* row, and the running balance
 counts the lines shown. The dates apply when you press Enter or leave the
@@ -294,7 +328,7 @@ check** opens a sample check (Sample Payee, $1,234.56, today, "Alignment
 test") in a new tab; print it on plain paper and hold it against your stock
 to see how far to nudge. The test check uses the stock and nudges as they
 stand in the form, saved or not, so a change can be tried before saving it
-(`GET /api/checks/test-print?check_stock=&check_position=&check_nudge_x_in=&check_nudge_y_in=&check_field_layout=`,
+(`GET /api/checks/test-print?check_stock=&check_position=&check_nudge_x_in=&check_nudge_y_in=&check_field_layout=&check_amount_no_dollar_sign=&check_amount_asterisk_fill=`,
 each optional). This applies to every check print path — a bill
 payment, Pay Bills, the batch print of waiting checks, a register check
 and an expense paid from a bank account.
@@ -326,6 +360,34 @@ what differs from today — `x` and `y` (inches), `size` (points) and `bold`
 (true or false), such as `{"date": {"x": -0.2, "size": 12, "bold": true}}`;
 `""` is today's layout. A value out of bounds is refused with a sentence that
 names the field, and nothing is saved.
+
+**The amount in figures** has two boxes of its own. Some stock prints its
+own "$" beside the amount box; **Leave the dollar sign off the amount**
+(v2.32.0) prints the figures as "1,234.56" so the check does not show two.
+**Fill the amount with asterisks** prints two asterisks in front of the
+figures so nothing can be written ahead of them:
+`$**1,234.56`, or `**1,234.56` with the dollar sign left off. Both are
+off by default, so a check that prints right today prints the same after an
+upgrade, whichever stock is chosen; turn them on to suit your stock. The
+figures stay right-aligned, so the last figure ends where it always has and
+the asterisks take room to its left; with the check on top, a payee's name
+long enough to be cut before the amount is cut 0.2 in sooner to leave them
+that room. With the check at the bottom and no address line under the
+company's name, or one, the payee's line sits beside the amount box, and a
+name long enough to reach it is cut with "…" just short of the box,
+whatever the amount and either box; with both address lines the line is
+below the box and a long name prints whole. A check prints as it did
+before where the app cannot be sure the line is beside the box: a payee set
+larger than 12 pt or moved part of the way off the box in the layout, a
+payee set smaller than 7.5 pt with one address line (a long name that small
+can still touch the bottom of the box), or a company name or address line
+that might wrap or has letters the check's font does not have. Either box applies to the check
+at the bottom and on top, to plain, pre-printed and blank stock, to every
+print path and to the test check, saved or not. The amount in words, the
+stubs, the vouchers and the MICR line print as they always have. The API
+keeps them as
+`check_amount_no_dollar_sign` and `check_amount_asterisk_fill`, `"true"` or
+`"false"` on `PUT /api/settings`.
 
 **Check position** (v2.31.9) says where the check sits on the sheet.
 **Check at the bottom** (the default) prints two stubs and then the check,
@@ -404,6 +466,94 @@ so it can be lined up without printing a check a bank would take
 first four and `account_number` (an empty one clears it); an unknown field
 or a bad value is a 422.
 
+### Pre-printed deposit slips
+
+A deposit prints as SlowBooks' own slip on plain paper (the account, the
+date, each payment with who, number, method and amount, the subtotals and
+the total). A company whose bank gives it pre-printed deposit slips, with the
+bank's labels, boxes and MICR line already on them, can print the deposit
+onto those instead: Settings → Payroll and checks → Check Printing →
+**Deposit slips** → **Deposit slip stock** → *Pre-printed deposit slips from
+the bank*. A deposit's Print and Save PDF then lay only the figures, each in
+its box, and print no labels, no logo, no MICR line and no routing or account
+digits. *Plain paper* (the default) prints the slip exactly as before.
+
+**The layout.** Measure your slip with a ruler, from its top-left corner as
+it feeds into the printer, and type where each figure goes in the **Deposit
+slip layout** table:
+
+| Figure | Left is | Default left, top (in) |
+|---|---|---|
+| Date (MM/DD/YYYY) | where it starts | 1.00, 0.90 |
+| Account (the bank account's name in SlowBooks) | where it starts | 1.00, 0.55 |
+| Cash | where it ends | 7.90, 0.55 |
+| Check number (first line) | where it starts | 4.90, 0.85 |
+| Check amount (first line) | where it ends | 7.90, 0.85 |
+| Checks subtotal | where it ends | 7.90, 2.90 |
+| Total | where it ends | 7.90, 3.20 |
+
+Left and top are inches from the slip's top-left corner (0 to 11, 0.01
+steps); top is the top of the figure. Amounts are placed by where they end,
+so the cents of every line sit in one column, and print without a dollar
+sign (the slip's box carries its own). **Size** is in points (6 to 18; every
+figure prints at 10 by default) and clearing **Print** leaves a figure off,
+for a slip that already carries the account's name, say. **Check lines on
+the slip** (1 to 30, default 8) and **Line spacing** (0.1 to 1 inch, default
+0.25) say how many checks the slip lists and how far apart its lines are; the
+check number and amount rows place the first line and the rest follow below
+it. The defaults are a generic business slip at the top of the sheet: a
+starting point, not any one bank's.
+
+Every payment the deposit took that is not cash goes on a check line, with
+its check number (or its reference when it has none); the cash prints as one
+amount, the checks subtotal is the sum of the check lines, and the total is
+the deposit's amount. Checks past the slip's lines continue on another page
+at the same lines, with the date and account, for the back of the slip or a
+second slip; the subtotal (of every check) and the total print on the first
+page. The deposit's other lines (money never invoiced, #792) print with its
+payments, after them, the same way (#883): a cash line adds to the cash, and
+any other line goes on a check line, with its check number when it has one; a
+deposit of other lines alone prints the same way, and the slip's figures
+always add up to the deposit's total. A void deposit prints its date, its
+account and VOID in the total's box, and no figures.
+
+A **left/right** and an **up/down nudge** (−0.5 to +0.5 inch, 0.01 steps; a
+positive nudge moves right and down) shift every figure together, for a
+printer that feeds a little off. **Print a test slip** opens a sample deposit
+(two checks, 1001 for 1,234.56 and 1002 for 250.00, and 75.00 cash on
+"Sample Checking", dated today) laid out for pre-printed slips with the
+layout and nudges as they stand in the form, saved or not; print it on plain
+paper and hold it against a slip, or print it on a spare slip. **Reset deposit
+slip layout to defaults** puts every figure back. Save Settings saves the
+stock, the nudges and the layout, an administrator's change like the rest of
+the settings; anyone who prints deposits can print the test slip.
+
+**The format, for making your own.** Through the API the layout is the
+setting `deposit_slip_layout`: JSON keyed by figure (`date`, `account`,
+`cash`, `check_number`, `check_amount`, `checks_subtotal`, `total`), each
+holding only what differs from the defaults above — `x` and `y` (inches),
+`size` (points) and `show` (`false` leaves it off) — plus `check_lines` with
+`count` and `spacing`:
+
+```json
+{
+  "date": {"x": 1.25, "y": 0.9},
+  "account": {"show": false},
+  "total": {"x": 7.5, "size": 12},
+  "check_lines": {"count": 6, "spacing": 0.3}
+}
+```
+
+`""` (the default) is the defaults. `PUT /api/settings` with
+`deposit_slip_stock` (`plain` | `preprinted`), `deposit_slip_layout` (the
+object or its JSON text), `deposit_slip_nudge_x_in` and
+`deposit_slip_nudge_y_in` saves them; a value out of bounds is refused with a
+sentence naming the figure, and nothing is saved. `GET
+/api/deposits/test-slip?deposit_slip_layout=&deposit_slip_nudge_x_in=&deposit_slip_nudge_y_in=`
+(each optional) answers the test slip, and a deposit's own
+`GET /api/deposits/{id}/pdf` and `/print-preview` print by the layout when
+the stock is pre-printed.
+
 ## Transfers
 
 **Transfer** on the Banking page or a register: date, amount, from, to, and
@@ -416,7 +566,7 @@ or card account posts as a transfer and keeps its class and job.
 ## Bank feeds and file imports: the review queue
 
 A statement line arriving by a bank feed (SimpleFIN, [setup-bank-feeds.md](setup-bank-feeds.md),
-or Mercury, [setup-mercury.md](setup-mercury.md)), or an OFX/QFX or CSV
+or Mercury, [setup-mercury.md](setup-mercury.md)), or an OFX/QFX/QBO or CSV
 import. A feed's **Imports into** list offers every bank and card account in
 the chart, and picking one makes the feed for it (2.31.1). CSV
 files: the Bank of America, Chase and PayPal layouts, or any file whose
@@ -467,6 +617,21 @@ uncategorised and is categorised in the review queue.
      job_id, vendor_id, customer_id, payee}]}`).
    - **Find matches** — re-runs auto-match for the feed.
    - **Rule…** — makes a bank rule from the line, for the next one like it.
+     The rule form opens with the line's payee as the pattern and its
+     category, class, job and name filled in. When the line's Name is a
+     vendor, the Vendor box picks that vendor; when it is a name that is no
+     vendor's yet, the Vendor box opens on **+ New Vendor** with the name
+     filled in, so creating the rule adds the vendor too (v2.32.0). The
+     vendor is added first; a name close to an active vendor's uses that
+     vendor instead, as a bill's quick add does. If the vendor cannot be
+     added, the rule is not saved and the message says why; if the rule is
+     refused after the vendor was added, the message says so and the form
+     keeps the new vendor picked. The line stays in To review with the
+     vendor as its Name, and the lines the rule matches show it. **+ New
+     Vendor** is in the Vendor box on Banking > Bank Rules too, and is not
+     offered to a read-only or accountant sign-in. A name typed in the
+     Vendor box that matches no vendor does not add one on its own: choose
+     **+ New Vendor** for that.
    - **Payout…** — on a Stripe, PayPal or Square payout, when payments post
      to a clearing account: posts the payout against it, fee and all
      ([setup-stripe.md](setup-stripe.md), "How it posts").

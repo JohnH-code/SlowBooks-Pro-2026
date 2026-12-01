@@ -50,6 +50,8 @@ function load(file, name, { accounts, settings = {}, routes = {} }) {
         classFormGroupHtml: async () => '',
         jobFormGroupHtml: async () => '',
         currencyFormGroupsHtml: () => '',
+        // the document's Tax exempt switch (#864) is not under test here
+        TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
         PaymentClass: { load: async () => {}, groupHtml: () => '' },
         ScanHelper: { scanRowHtml: () => '', wire() {} },
         DepositAccounts: depositAccounts(App),
@@ -68,6 +70,10 @@ function load(file, name, { accounts, settings = {}, routes = {} }) {
     };
     context.fetchAllPages = url => context.API.get(url);
     vm.createContext(context);
+    // the tortoise helper the forms' teaching text sits behind (#977)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/hint.js'), 'utf8'), context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
     vm.runInContext(fs.readFileSync(path.join(JS, file), 'utf8') + `\nthis.${name} = ${name};`, context);
     return { page: context[name], modal: () => modal, context, fields };
 }
@@ -160,6 +166,8 @@ function settingsPage() {
         toast() {}, document: { getElementById: () => null },
     };
     vm.createContext(context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
     vm.runInContext(fs.readFileSync(path.join(JS, 'payment_terms.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(JS, 'settings.js'), 'utf8') + '\nthis.page = SettingsPage;', context);
     return context.page;
@@ -217,7 +225,10 @@ test('editing a deposit offers no account to change: it keeps its own', async ()
     });
     await p.page.editDeposit(31);
     assert.ok(p.modal().includes('DepositsPage.saveEdit(31)'));
-    assert.ok(!/deposit_to_account_id|deposit-bank-acct|<select/.test(p.modal()));
+    assert.ok(!/deposit_to_account_id|deposit-bank-acct/.test(p.modal()));
+    // the only pickers are the other lines' own (#792): never a bank account's
+    const selects = [...p.modal().matchAll(/<select([^>]*)>/g)].map(m => m[1]);
+    assert.ok(selects.every(attrs => /class="dep-other-/.test(attrs)), selects.join(' | '));
 });
 
 for (const [file, name, open] of forms) {

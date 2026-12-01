@@ -9,6 +9,7 @@ fresh company gives the same Trial Balance."""
 
 import io
 from decimal import Decimal
+from datetime import date
 from pathlib import Path
 
 from sqlalchemy.orm import sessionmaker
@@ -118,24 +119,30 @@ def _books(client, accounts):
             },
         )
     )
-    _ok(
-        client.post(
-            "/api/journal",
-            json={
-                "date": "2026-03-31",
-                "description": "Accrue insurance",
-                "reference": "AJE-1",
-                "lines": [
-                    {"account_id": ins, "debit": "120.00", "credit": "0"},
-                    {
-                        "account_id": accounts["2000"].id,
-                        "debit": "0",
-                        "credit": "120.00",
-                    },
-                ],
+    # A journal entry on Accounts Payable, saved before 2.32 refused one on
+    # the journal form (#897): an old company file still has them, and the
+    # export carries it like any other entry.
+    from sqlalchemy.orm import object_session
+
+    from app.services.accounting import create_journal_entry
+
+    db = object_session(accounts["2000"])
+    create_journal_entry(
+        db,
+        date(2026, 3, 31),
+        "Accrue insurance",
+        [
+            {"account_id": ins, "debit": Decimal("120.00"), "credit": Decimal("0")},
+            {
+                "account_id": accounts["2000"].id,
+                "debit": Decimal("0"),
+                "credit": Decimal("120.00"),
             },
-        )
+        ],
+        source_type="manual",
+        reference="AJE-1",
     )
+    db.commit()
 
 
 def _blocks(text):
@@ -275,7 +282,9 @@ def test_general_journal_blocks_come_back_once_and_as_adjusting_on_request(
 
     body = upload(adjusting=True)
     assert body["journal_entries"] == 1 and body["ledger_entries"] == 1, body
-    entries = client.get("/api/journal").json()
+    entries = client.get("/api/journal", params={"start_date": "1900-01-01"}).json()[
+        "entries"
+    ]
     assert len(entries) == 1
     e = entries[0]
     assert e["reference"] == "AJE-7" and e["is_adjusting"] is True
@@ -287,7 +296,14 @@ def test_general_journal_blocks_come_back_once_and_as_adjusting_on_request(
     }
     again = upload(adjusting=False)
     assert again["journal_entries"] == 0 and again["duplicates_skipped"] == 1
-    assert len(client.get("/api/journal").json()) == 1
+    assert (
+        len(
+            client.get("/api/journal", params={"start_date": "1900-01-01"}).json()[
+                "entries"
+            ]
+        )
+        == 1
+    )
     # an unbalanced block is refused with its figures
     bad = GJ_IIF.replace("-120.00", "-100.00")
     body = _ok(
@@ -347,12 +363,19 @@ def test_the_adjusting_entries_import_takes_general_journal_rows_only(
     assert (
         "Check row" in body["errors"][0] and "Nothing was posted" in body["errors"][0]
     )
-    assert client.get("/api/journal").json() == []
+    assert (
+        client.get("/api/journal", params={"start_date": "1900-01-01"}).json()[
+            "entries"
+        ]
+        == []
+    )
 
     body = upload(GJ_ONLY, adjusting_only=True)
     assert body["errors"] == [], body["errors"]
     assert body["journals"] == 1 and body["adjusting"] is True
-    entries = client.get("/api/journal?adjusting=true").json()
+    entries = client.get("/api/journal?adjusting=true&start_date=1900-01-01").json()[
+        "entries"
+    ]
     assert len(entries) == 1
     assert entries[0]["is_adjusting"] is True and entries[0]["posted_by"] == "admin"
     assert entries[0]["total_debit"] == 120.0

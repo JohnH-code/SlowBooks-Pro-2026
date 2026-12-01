@@ -8,7 +8,7 @@ no role and is the admin."""
 
 from fastapi import HTTPException, Request
 
-from app.models.users import ROLE_ADMIN
+from app.models.users import ROLE_ACCOUNTANT, ROLE_ADMIN, ROLE_READONLY
 
 
 def current_role(request: Request) -> str:
@@ -23,6 +23,16 @@ def current_role(request: Request) -> str:
 
 def is_admin(request: Request) -> bool:
     return current_role(request) == ROLE_ADMIN
+
+
+def reads_mail_server_words(request: Request) -> bool:
+    """Whether this reader may be given a mail server's own reply to a
+    failed send: an administrator signed in themselves. An API token is
+    never one, whatever role it carries, so an assistant connected to the
+    books never reads a reply (see app/services/email_errors.py)."""
+    if getattr(getattr(request, "state", None), "token_principal", None):
+        return False
+    return is_admin(request)
 
 
 def require_admin(request: Request) -> None:
@@ -47,3 +57,10 @@ def may_download_backups(request: Request) -> bool:
         return True
     tp = getattr(getattr(request, "state", None), "token_principal", None)
     return bool(tp and tp.get("allow_backups"))
+
+
+def sees_estimate_cost(request: Request) -> bool:
+    """An estimate's cost side is the contractor's own (#824): a bookkeeper
+    and an administrator read it; a read-only or accountant sign-in or token
+    reads the estimate without it."""
+    return current_role(request) not in (ROLE_READONLY, ROLE_ACCOUNTANT)

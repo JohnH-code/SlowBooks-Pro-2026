@@ -8,11 +8,12 @@
 
 import json
 from datetime import datetime
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel
-from app.schemas.common import StrictModel
+from app.services.terminology import said
+from app.schemas.common import BIGINT_MAX, BIGINT_MIN, StrictModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -37,6 +38,9 @@ _ALLOWED_TYPES = {
     "profit_loss_by_job",
     "profit_loss_detail",  # every line under each P&L account (#477)
     "balance_sheet",
+    # the dates (or as_of_date), the basis, the adjusting-entries and
+    # zero-balance choices, as the view's address carries them (#806)
+    "trial_balance",
     "ar_aging",
     "ap_aging",
     "sales_tax",
@@ -59,6 +63,8 @@ _ALLOWED_TYPES = {
     "fund_balances",
     "functional_expenses",
     "pledges",
+    # the customer, job-type and before-sales-tax choices ride along (#795)
+    "estimate_closing_rate",
 }
 
 
@@ -115,7 +121,11 @@ def create_saved_report(data: SavedReportCreate, db: Session = Depends(get_db)):
     if data.report_type not in _ALLOWED_TYPES:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown report_type '{data.report_type}'. Allowed: {sorted(_ALLOWED_TYPES)}",
+            detail=said(
+                "Unknown report_type '{}'. Allowed: {}",
+                data.report_type,
+                sorted(_ALLOWED_TYPES),
+            ),
         )
     if not data.name.strip():
         raise HTTPException(status_code=400, detail="name is required")
@@ -133,13 +143,15 @@ def create_saved_report(data: SavedReportCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/{report_id}", response_model=SavedReportResponse)
-def get_saved_report(report_id: int, db: Session = Depends(get_db)):
+def get_saved_report(
+    report_id: int = Path(ge=BIGINT_MIN, le=BIGINT_MAX), db: Session = Depends(get_db)
+):
     return get_or_404(db, SavedReport, report_id)
 
 
 @router.put("/{report_id}", response_model=SavedReportResponse)
 def update_saved_report(
-    report_id: int,
+    report_id: Annotated[int, Path(ge=BIGINT_MIN, le=BIGINT_MAX)],
     data: SavedReportUpdate,
     db: Session = Depends(get_db),
 ):
@@ -155,7 +167,9 @@ def update_saved_report(
 
 
 @router.delete("/{report_id}")
-def delete_saved_report(report_id: int, db: Session = Depends(get_db)):
+def delete_saved_report(
+    report_id: int = Path(ge=BIGINT_MIN, le=BIGINT_MAX), db: Session = Depends(get_db)
+):
     report = get_or_404(db, SavedReport, report_id)
     db.delete(report)
     db.commit()

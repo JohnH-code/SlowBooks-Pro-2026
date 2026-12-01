@@ -17,6 +17,7 @@ import logging
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.database import get_db
 from app.routes._roles import require_admin
 from app.services import file_store, legacy_uploads
@@ -75,8 +76,10 @@ async def upload_logo(
     if content_type not in _LOGO_EXT_BY_TYPE:
         raise HTTPException(
             status_code=400,
-            detail="Logo must be a PNG, JPEG, GIF, WebP, or SVG image "
-            f"(got '{file.content_type or 'unknown'}').",
+            detail=said(
+                "Logo must be a PNG, JPEG, GIF, WebP, or SVG image (got '{}').",
+                file.content_type or "unknown",
+            ),
         )
 
     content = await file.read()
@@ -108,6 +111,14 @@ def logo_info(db: Session = Depends(get_db)):
 def remove_logo(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
     file_store.remove_logo(db)
+    # "Show the company logo in SlowBooks Pro" goes off with the logo it
+    # showed (2.32.0): a logo uploaded later shows in the app only once an
+    # administrator turns it on again, where Settings offers it.
+    from app.services import company_logo
+    from app.services.settings_service import get_setting_raw, set_setting
+
+    if (get_setting_raw(db, company_logo.SETTING) or "").strip() == "true":
+        set_setting(db, company_logo.SETTING, "false")
     db.commit()
     return {"status": "deleted"}
 
@@ -122,7 +133,8 @@ def logo_image(file_id: int, db: Session = Depends(get_db)):
 def legacy_folder(request: Request, db: Session = Depends(get_db)):
     """What the folder releases before 2.18.0 kept every company's uploads
     in still holds, and which companies still have to copy their files
-    from it: {"files", "bytes", "pending_companies", "can_remove"}."""
+    from it: {"files", "bytes", "pending_companies", "pending_message",
+    "can_remove"}."""
     require_admin(request)
     return legacy_uploads.folder_state(db)
 

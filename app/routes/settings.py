@@ -7,17 +7,28 @@ import logging
 
 from datetime import date
 
+import hashlib
+import json
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
+from app.services.terminology import Sentence, said
 from app.database import get_db
 from app.models.settings import DEFAULT_SETTINGS
 from app.schemas.common import StrictModel
 from app.services import bank_check_details
+from app.services import check_memo as _check_memo
 from app.services.nacha_export import validate_routing_number
+from app.services.state_tax.employer_share import (
+    SETTING_KEYS as EMPLOYER_SHARE_KEYS,
+    SHARE_VALUES,
+    refusal as employer_share_refusal,
+)
 from app.services.settings_service import (
     ENCRYPTED_SETTINGS_KEYS,
     SECRET_PLACEHOLDER,
@@ -83,6 +94,7 @@ ENUM_SETTINGS = {
     "closing_date_no_password": frozenset({"warn", "refuse"}),
     # how big the logo prints (John's build)
     "invoice_logo_size": frozenset({"small", "medium", "large", "xlarge"}),
+    "company_logo_in_app": frozenset({"true", "false"}),
     "class_warn_blank": frozenset({"true", "false"}),
     "new_lines_taxable": frozenset({"true", "false"}),
     "use_account_numbers": frozenset({"true", "false"}),
@@ -90,8 +102,17 @@ ENUM_SETTINGS = {
     # Where the check face prints (#727): bottom = stub / stub / check,
     # top = check / voucher / voucher (QuickBooks' standard voucher stock).
     "check_position": frozenset({"bottom", "top"}),
+    # What a bill payment's check memo carries (#800): the bill's
+    # reference, the bill's memo, or nothing (app/services/check_memo.py).
+    "check_memo": _check_memo.CHOICES,
     "check_blank_stock": frozenset({"true", "false"}),
     "check_micr_amount": frozenset({"true", "false"}),
+    # The deposit slip (#798): plain paper prints SlowBooks' own slip;
+    # preprinted lays the figures onto the bank's slip by
+    # deposit_slip_layout.
+    "deposit_slip_stock": frozenset({"plain", "preprinted"}),
+    "check_amount_no_dollar_sign": frozenset({"true", "false"}),
+    "check_amount_asterisk_fill": frozenset({"true", "false"}),
     "warn_date_past": frozenset({"true", "false"}),
     "warn_date_future": frozenset({"true", "false"}),
     "warn_duplicate_check_number": frozenset({"true", "false"}),
@@ -102,7 +123,30 @@ ENUM_SETTINGS = {
     "cheque_layout": frozenset({"top", "middle", "bottom"}),
     "hst_filing_frequency": frozenset({"none", "monthly", "quarterly", "annual"}),
     "hst_year_end_month": frozenset({str(m) for m in range(1, 13)}),
+    # A construction estimate's layout (#774).
+    "estimate_style": frozenset({"line_markup", "commercial_bid"}),
+    # The paid-leave employer share as the agency determined it (#825).
+    **{key: SHARE_VALUES for key in EMPLOYER_SHARE_KEYS},
 }
+
+# The sentence a settings save answers with when the company type changed:
+# an open window keeps the old type's words and sidebar until it is
+# started again, and the app does not redraw them live (owner's call,
+# 2026-11-12: a note, not a live re-render).
+COMPANY_TYPE_WORDS = {
+    "business": "business",
+    "nonprofit": "nonprofit",
+    "construction": "construction",
+}
+COMPANY_TYPE_RESTART_NOTE = (
+    "The company is now a {kind} company. An open SlowBooks Pro window keeps "
+    "its old words and pages until it is started again; restart it to see "
+    "the {kind} ones."
+)
+
+
+# A refusal said in a bookkeeper's words where the bare list would not be.
+ENUM_REFUSALS = {"check_memo": _check_memo.REFUSAL}
 
 
 class SettingsUpdate(BaseModel):
@@ -128,8 +172,13 @@ def _with_entity(db: Session) -> dict:
     return result
 
 
+def get_settings(db: Session) -> dict:
+    """The settings answer as a dict, for code in this process."""
+    return _with_entity(db)
+
+
 @router.get("")
-def get_settings(db: Session = Depends(get_db)):
+def read_settings(request: Request, db: Session = Depends(get_db)):
     """Every company setting, secrets redacted.
 
     Units to know before copying a value onto a document:
@@ -139,8 +188,42 @@ def get_settings(db: Session = Depends(get_db)):
     orders, recurring templates) is a FRACTION (0.089), kept to six places.
     Divide by 100 before posting; the API rejects a document `tax_rate`
     above 1.
+
+    The answer carries an `ETag`, a digest of the body. Send it back in
+    `If-None-Match` and an unchanged answer is a bare `304 Not Modified`:
+    the open window asks this on focus and on every page it opens (#828),
+    so a setting changed by another window, a script or an API token shows
+    without a Save, at the cost of one small request when nothing changed.
     """
-    return _with_entity(db)
+    body = jsonable_encoder(_with_entity(db))
+    tag = settings_etag(body)
+    if _tag_matches(request.headers.get("if-none-match"), tag):
+        return Response(status_code=304, headers={"ETag": tag})
+    return JSONResponse(body, headers={"ETag": tag})
+
+
+def settings_etag(body: dict) -> str:
+    """The settings answer's entity tag: a digest of exactly what was sent,
+    so any change to a value the body carries (from any route) changes it,
+    and nothing else does. Secrets are redacted before this sees them."""
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return '"' + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32] + '"'
+
+
+def _tag_matches(header: str | None, tag: str) -> bool:
+    """If-None-Match holds this tag: one of a comma-separated list, weak
+    (W/) or strong, or `*`."""
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == tag:
+            return True
+    return False
 
 
 @router.get("/unreadable-secrets")
@@ -319,9 +402,50 @@ def _guard_payroll_accounts(db: Session, cleaned: dict) -> None:
                 status_code=400,
                 detail=f"The {piece.label} account id must be a number.",
             )
-        problem = payroll_accounts.account_problem(db.get(Account, acct_id), piece, db)
+        acct = db.get(Account, acct_id)
+        problem = payroll_accounts.account_problem(acct, piece, db)
         if problem:
             raise HTTPException(status_code=400, detail=problem)
+        _refuse_a_ticked_customer_deposit_account(db, cleaned, piece, acct)
+
+
+def _customer_deposit_ids_after(db: Session, cleaned: dict) -> set[int]:
+    """Customer deposits and retainers (#1237) as it will be after this
+    save: the request's list when it sends one (cleaned to JSON), else the
+    saved one."""
+    from app.services.customer_deposit_accounts import configured_ids
+
+    if "customer_deposit_account_ids" not in cleaned:
+        return configured_ids(db)
+    return {int(i) for i in json.loads(cleaned["customer_deposit_account_ids"])}
+
+
+def _refuse_a_ticked_customer_deposit_account(
+    db: Session, cleaned: dict, piece, acct
+) -> None:
+    """A payroll posting account (#620) may not be one ticked under
+    Customer deposits and retainers (#1237) once this save is made, whether
+    the request sends the list or not: a 400 saying so, rather than a save
+    that leaves the two settings in conflict. An overlap already saved
+    before this save is left for the person to put right (the form sends
+    both settings on every save, so refusing it would refuse every save)."""
+    from app.services.customer_deposit_accounts import configured_ids, payroll_ids
+
+    if acct.id not in _customer_deposit_ids_after(db, cleaned):
+        return
+    if acct.id in configured_ids(db) and acct.id in payroll_ids(db):
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=said(
+            "The "
+            + piece.label
+            + " account cannot be {}: it is ticked under Settings → "
+            "Connections → Deposits → Customer deposits and retainers. Untick "
+            "it there, or choose another account. Nothing was saved.",
+            acct.name,
+        ),
+    )
 
 
 def _deposit_bank_account(db: Session, value, label: str):
@@ -335,7 +459,9 @@ def _deposit_bank_account(db: Session, value, label: str):
     if acct is None:
         raise HTTPException(
             status_code=422,
-            detail=f"{label}: no account {text} in the chart. Nothing was saved.",
+            detail=said(
+                label + ": no account {} in the chart. Nothing was saved.", text
+            ),
         )
     if acct.bank_kind != "bank":
         raise HTTPException(
@@ -351,6 +477,72 @@ def _deposit_bank_account(db: Session, value, label: str):
             detail=f"{label}: {acct.name} is inactive. Nothing was saved.",
         )
     return acct
+
+
+def _guard_customer_deposit_accounts(db: Session, cleaned: dict) -> None:
+    """Customer deposits and retainers (#1237): every account the request
+    ticks (cleaned to a JSON list of ids) is in the chart, a liability, not a
+    bank or credit card account, not a control account (Accounts Payable,
+    Sales Tax Payable and the rest, which their own documents keep), not a
+    construction account the app posts to on its own (Retainage Payable, the
+    WIP accounts, Use Tax Payable, and Customer Deposits, whose job deposits
+    the pay application applies), not a payroll account (the 23xx payroll
+    liabilities and any account Settings → Payroll Accounts names, counting
+    the ones this same request chooses) and active.
+    Anything else is refused with a 422 saying why, before any setting is
+    written.
+
+    An account already on the saved list is judged only on what this save
+    changes: one that has stopped qualifying since it was ticked (made
+    inactive, deleted, renamed onto a construction account) stays on the
+    list the form sends back, is treated as not ticked, and does not lock
+    every other setting; one this save would make a payroll account is
+    refused."""
+    from app.models.accounts import Account
+    from app.services.customer_deposit_accounts import (
+        configured_ids,
+        not_usable_because,
+    )
+
+    if "customer_deposit_account_ids" not in cleaned:
+        return
+    saved = configured_ids(db)
+    label = "Customer deposits and retainers"
+    for acct_id in sorted(_customer_deposit_ids_after(db, cleaned)):
+        acct = db.get(Account, acct_id)
+        if acct_id in saved:
+            if acct is None:
+                continue
+            if not_usable_because(db, acct) is not None or acct.is_active is False:
+                continue
+        if acct is None:
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": no account {} in the chart. Nothing was saved.",
+                    str(acct_id),
+                ),
+            )
+        why = not_usable_because(db, acct, pending=cleaned)
+        if why is None and acct.is_active is False:
+            # it qualifies but for being inactive: say how to fix that
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": {} is inactive. Make it active in the Chart of "
+                    "Accounts, or untick it here. Nothing was saved.",
+                    acct.name,
+                ),
+            )
+        if why:
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": {} " + why + ". Choose a liability account that "
+                    "holds money customers paid ahead. Nothing was saved.",
+                    acct.name,
+                ),
+            )
 
 
 def _guard_deposit_accounts(db: Session, cleaned: dict) -> None:
@@ -418,6 +610,30 @@ def _clearing_off_warnings(db: Session, cleaned: dict) -> list[str]:
     return warnings
 
 
+def _logo_option_needs_its_logo(db: Session, cleaned: dict) -> None:
+    """Show the company logo in SlowBooks Pro never stands on with no logo
+    (2.32.0): a save that would leave it on with none (a form drawn before
+    the logo was removed, a second window, a script, or one that clears the
+    logo's path) stores it off, so a logo uploaded later shows in the app
+    only once an administrator turns it on again. Stored off rather than
+    refused, so a page drawn before the removal still saves its other edits."""
+    from app.services import company_logo, file_store
+
+    path_key = "company_logo_path"
+    if company_logo.SETTING not in cleaned and path_key not in cleaned:
+        return
+    on = cleaned.get(company_logo.SETTING)
+    if on is None:
+        on = get_setting_raw(db, company_logo.SETTING) or ""
+    if on.strip() != "true":
+        return
+    path = cleaned.get(path_key)
+    if path is None:
+        path = get_setting_raw(db, path_key)
+    if file_store.logo_row(db, file_store.logo_id(path)) is None:
+        cleaned[company_logo.SETTING] = "false"
+
+
 @router.put("")
 def update_settings(
     data: SettingsUpdate, request: Request, db: Session = Depends(get_db)
@@ -447,10 +663,11 @@ def update_settings(
         if other:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    f"Another company file ({other}) is already named "
-                    f"'{incoming['company_name'].strip()}'. Choose a name that "
-                    "tells the two apart."
+                detail=said(
+                    "Another company file ({}) is already named '{}'. Choose "
+                    "a name that tells the two apart.",
+                    other,
+                    incoming["company_name"].strip(),
                 ),
             )
     # Check every value before writing any: one refused field must not leave
@@ -462,9 +679,12 @@ def update_settings(
             continue
         allowed = ENUM_SETTINGS.get(key)
         if allowed is not None and value not in allowed:
+            if key in EMPLOYER_SHARE_KEYS:
+                raise HTTPException(status_code=422, detail=employer_share_refusal(key))
             raise HTTPException(
                 status_code=422,
-                detail=(
+                detail=ENUM_REFUSALS.get(key)
+                or (
                     f"{key} must be one of: "
                     + ", ".join(sorted(x for x in allowed if x))
                 ),
@@ -478,11 +698,13 @@ def update_settings(
     if problems:
         raise HTTPException(
             status_code=422,
-            detail=" ".join(problems) + " Nothing was saved.",
+            # each problem keeps what was typed in it as typed (said)
+            detail=Sentence(" ").join(problems) + " Nothing was saved.",
         )
     _guard_clearing_accounts(db, cleaned)
     _guard_payroll_accounts(db, cleaned)
     _guard_deposit_accounts(db, cleaned)
+    _guard_customer_deposit_accounts(db, cleaned)
     # The "Taxed as" select is hidden for a non-LLC but the form still submits
     # its last value; drop a stale election so it never lingers (#488).
     if "llc_tax_election" in cleaned:
@@ -491,7 +713,12 @@ def update_settings(
             effective_type = get_setting_raw(db, "entity_type") or ""
         if effective_type != "llc":
             cleaned["llc_tax_election"] = ""
+    _logo_option_needs_its_logo(db, cleaned)
     clearing_warnings = _clearing_off_warnings(db, cleaned)
+    # The open window's words and sidebar follow the company type at the
+    # next start (the window that changes it reloads itself): a save from
+    # elsewhere, an agent or a script, is told so in a sentence (#828).
+    type_before = get_setting_raw(db, "company_type") or "business"
     for key, value in cleaned.items():
         set_setting(db, key, value)
     # The equity accounts follow a newly chosen entity type while the chart
@@ -513,11 +740,16 @@ def update_settings(
         result["entity_equity"] = equity
     if clearing_warnings:
         result["clearing_warnings"] = clearing_warnings
+    type_after = cleaned.get("company_type", type_before) or "business"
+    if type_after != type_before:
+        result["restart_note"] = COMPANY_TYPE_RESTART_NOTE.format(
+            kind=COMPANY_TYPE_WORDS.get(type_after, type_after)
+        )
     return result
 
 
 @router.post("/test-email")
-def test_email(db: Session = Depends(get_db)):
+def test_email(request: Request, db: Session = Depends(get_db)):
     """Feature 8: Send a test email to verify SMTP settings."""
     settings = get_all_settings(db)
     if not settings.get("smtp_host"):
@@ -528,35 +760,27 @@ def test_email(db: Session = Depends(get_db)):
         sent = send_email(
             db=db,
             to_email=settings.get("smtp_from_email") or settings.get("smtp_user", ""),
-            subject="Slowbooks Pro 2026 — Test Email",
-            html_body="<p>This is a test email from Slowbooks Pro 2026. SMTP is configured correctly.</p>",
+            subject="SlowBooks Pro 2026 — Test Email",
+            html_body="<p>This is a test email from SlowBooks Pro 2026. SMTP is configured correctly.</p>",
             entity_type="settings_test",
         )
         if not sent:
-            # send_email() swallows the SMTP error and logs it; read that row
-            # back so the failure can say the reason itself (#447) instead of
-            # sending the user off to find a log that had no UI.
-            from app.models.email_log import EmailLog
-            from app.services.email_errors import (
-                explain_send_failure,
-                failure_sentence,
-            )
+            # send_email() swallows the SMTP error and logs it; the answer
+            # says the reason itself (#447): the sentence and, Test Email
+            # being an administrator's, the mail server's reply as it was
+            # received, read through the one reader of the log
+            from app.routes._roles import reads_mail_server_words
+            from app.services.email_errors import failed_test_email_detail
 
-            row = (
-                db.query(EmailLog)
-                .filter(EmailLog.entity_type == "settings_test")
-                .order_by(EmailLog.id.desc())
-                .first()
+            detail = failed_test_email_detail(
+                db, reads_mail_server_words(request), settings.get("smtp_host", "")
             )
-            error_text = row.error_message if row else ""
-            reason, _ = explain_send_failure(error_text, settings.get("smtp_host", ""))
-            detail = "Test email failed to send."
-            if reason:
-                detail += f" {reason}"
-            detail += " " + failure_sentence(error_text, settings.get("smtp_host", ""))
-            detail += " The full list is under Settings → Email (SMTP) → Recent sends."
             raise HTTPException(status_code=502, detail=detail)
-        return {"status": "sent"}
+        from app.services.email_errors import sent_answer
+
+        # with a note when the server refused a copy (an Always CC or
+        # Always BCC address it does not take)
+        return sent_answer(db, "settings_test", None)
     except HTTPException:
         # Don't let the catch-all below rewrite our own 502 into a 500.
         raise

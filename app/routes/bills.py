@@ -3,8 +3,8 @@
 # Feature 1: DR Expense, CR AP (2000) on create; DR AP, CR Bank on payment
 # ============================================================================
 
+from app.services.terminology import said
 from app.routes._print import print_html
-import re
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -34,6 +34,7 @@ from app.services.accounting import (
     get_ap_account_id,
     reversing_lines,
 )
+from app.services import pending_attachments
 from app.services.audit import audited_bulk_delete
 from app.services.compliance import vendor_compliance
 from app.services.early_pay_discounts import discounted_on
@@ -90,7 +91,8 @@ def list_bills(
         )
     bills = q.order_by(Bill.date.desc(), Bill.id.desc()).offset(skip).limit(limit).all()
     results = []
-    terms_reader = DocumentTerms(db, "bill")
+    # the discounts taken, one query for the page (not one a row)
+    terms_reader = DocumentTerms(db, "bill").prefetch(bills)
     for b in bills:
         resp = BillResponse.model_validate(b)
         terms_reader.fill(resp, b)
@@ -166,10 +168,10 @@ def bill_print_preview(bill_id: int, db: Session = Depends(get_db)):
 def _default_bill_number(db: Session, vendor: Vendor, date) -> str:
     """'20260902-GK' for Gin Kee on 2026-09-02; '-2', '-3' … when that
     vendor already has a bill under the same generated number."""
-    initials = "".join(
-        w[0] for w in re.findall(r"[A-Za-z0-9]+", vendor.name or "")
-    ).upper()[:4]
-    base = f"{date:%Y%m%d}-{initials or 'BILL'}"
+    # the same base the check memo reads as "no reference" (#800)
+    from app.services.check_memo import generated_bill_number_base
+
+    base = generated_bill_number_base(vendor.name, date)
     taken = {
         row[0]
         for row in db.query(Bill.bill_number)
@@ -444,7 +446,7 @@ def _flush_number(db: Session, number: str) -> None:
         db.rollback()
         raise HTTPException(
             status_code=409,
-            detail=f"Bill number {number!r} already exists for this vendor",
+            detail=said("Bill number {!r} already exists for this vendor", number),
         )
 
 
@@ -506,6 +508,9 @@ def _resync_po_status(db: Session, po_ids) -> None:
 def create_bill(data: BillCreate, db: Session = Depends(get_db)):
     check_closing_date(db, data.date)
     _reject_po_line_links(data.lines)
+    # files attached on the form before this save (#796): checked before
+    # anything is written, attached with the bill below
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     vendor = db.query(Vendor).filter(Vendor.id == data.vendor_id).first()
     if not vendor:
@@ -533,7 +538,11 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
     if dup:
         raise HTTPException(
             status_code=409,
-            detail=f"Bill number {bill_number!r} already exists for this vendor (bill #{dup.id})",
+            detail=said(
+                "Bill number {!r} already exists for this vendor (bill #{})",
+                bill_number,
+                dup.id,
+            ),
         )
 
     # Terms the caller didn't send are the vendor's (Blue Heron is Net 15;
@@ -617,6 +626,8 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
         data.date,
         retainage_held=retainage_held,
     )
+    db.flush()
+    pending_attachments.bind(db, pending, "bill", bill.id)
 
     db.commit()
     db.refresh(bill)
@@ -706,7 +717,11 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         if dup:
             raise HTTPException(
                 status_code=409,
-                detail=f"Bill number {number!r} already exists for this vendor (bill #{dup.id})",
+                detail=said(
+                    "Bill number {!r} already exists for this vendor (bill #{})",
+                    number,
+                    dup.id,
+                ),
             )
 
     date_changed = new_date != bill.date
@@ -738,6 +753,22 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         key in update_data and update_data[key] != getattr(bill, key)
         for key in repost_fields
     )
+    # A bill the QuickBooks Online import carried onto 2000 has no posting of
+    # its own: its balance is the history's. An edit of its lines or amount
+    # would move the A/P aging without moving 2000, so they stay as they
+    # came (#713, as #704 keeps a carried invoice's); the rest edits as on any
+    # bill, with nothing posted.
+    from app.services.qbo_export_import import (
+        carried_bill_edit_refusal,
+        is_carried_payable,
+    )
+
+    if is_carried_payable(db, bill):
+        refusal = carried_bill_edit_refusal(bill, data, update_data)
+        if refusal:
+            raise HTTPException(status_code=409, detail=refusal)
+        needs_repost = False
+
     # A retainage release bill (#555) debits 2050, not an expense account; a
     # re-post would put its line on the vendor's default expense instead.
     if needs_repost and (bill.retainage_released or 0) > 0:
@@ -953,7 +984,10 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
                     raise HTTPException(
                         status_code=422,
                         detail=f"Line id {sent.id} is not a line of this bill. "
-                        "Send a line without an id to add it.",
+                        "The bill was probably changed after you opened it: "
+                        "close it and open it again, then make your change. "
+                        "(Through the API, add a new line by sending it "
+                        "without an id.)",
                     )
 
         # each old line leaves a DELETE event with its amounts (#289)
@@ -1069,6 +1103,13 @@ def void_bill(bill_id: int, db: Session = Depends(get_db)):
     from app.services.inventory_hooks import oversold_by_reversal
 
     stock_warnings = warn_or_refuse_shorts(db, oversold_by_reversal(db, bill), "void")
+
+    # A bill the QuickBooks Online import carried onto 2000 with no posting:
+    # its balance moves off 2000 to QuickBooks' payable, so the A/P aging
+    # still equals 2000 (#713, as #704 does for a carried invoice)
+    from app.services.qbo_export_import import void_carried_payable_posting
+
+    void_carried_payable_posting(db, bill=bill)
 
     reversal_id = None
     if bill.transaction_id:

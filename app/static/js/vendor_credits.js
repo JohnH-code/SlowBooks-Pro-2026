@@ -50,7 +50,10 @@ const VendorCreditsPage = {
             </table></div>
             <p style="margin-top:8px;">Total ${formatCurrency(c.total)} &middot; applied ${formatCurrency(c.amount_applied)} &middot; remaining <strong>${formatCurrency(c.balance_remaining)}</strong></p>
             ${typeof Replace === 'undefined' ? '' : Replace.links(c, 'vendor_credit', n => `#/vendor-credits/${n}`)}
+            ${InvoicesPage.attachmentsPanelHtml('vendor_credit', c.id)}
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('vendor_credit', c.id)}
             <div class="form-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`);
+        InvoicesPage.loadAttachments('vendor_credit', c.id);
         // the document's own address, so Back returns to the list and the Open group lists it (NEW-164)
         if (App.documentAddress) App.documentAddress(`#/vendor-credits/${Number(id)}`);
         return '';
@@ -87,9 +90,9 @@ const VendorCreditsPage = {
 
         const vendOpts = vendors.map(v => `<option value="${v.id}">${escapeHtml(v.name)}</option>`).join('');
 
+        PendingFiles.reset();  // files attached before the first save (#881)
         openModal('New Vendor Credit', `
             <form id="vc-form" onsubmit="VendorCreditsPage.save(event)">
-                <p class="form-hint">Enter the credit as a positive amount. It reduces what you owe this vendor, and you choose which bill it settles afterwards.</p>
                 <div class="form-grid">
                     <div class="form-group"><label>Vendor *</label>
                         <select name="vendor_id" required><option value="">Select...</option>${vendOpts}</select></div>
@@ -103,7 +106,7 @@ const VendorCreditsPage = {
                 </div>
                 <h3 style="margin:12px 0 8px;font-size:14px;">Credit Lines</h3>
                 <table class="line-items-table">
-                    <thead><tr><th scope="col">Item</th><th scope="col">Account</th><th scope="col">Description</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th></tr></thead>
+                    <thead><tr><th scope="col">Item</th><th scope="col">Account</th><th scope="col">Description</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount ${hint('Enter the credit as a positive amount. It reduces what you owe this vendor, and you choose which bill it settles afterwards.', 'Amount')}</th></tr></thead>
                     <tbody id="vc-lines">${VendorCreditsPage.lineHtml(0)}</tbody>
                 </table>
                 <button type="button" class="btn btn-sm btn-secondary" style="margin-top:8px;" onclick="VendorCreditsPage.addLine()">+ Add Line</button>
@@ -114,12 +117,13 @@ const VendorCreditsPage = {
                 </div>
                 <div class="form-group" style="margin-top:12px;"><label>Notes</label>
                     <textarea name="notes"></textarea></div>
+                ${PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Create Vendor Credit</button>
                 </div>
-            </form>`);
-        typeof LineOrder !== 'undefined' && LineOrder.attach('#vc-lines', { add: () => VendorCreditsPage.addLine(), changed: () => VendorCreditsPage.recalc() });
+            </form>`, { onClose: () => PendingFiles.discard() });
+        typeof LineOrder !== 'undefined' && LineOrder.attach('#vc-lines', { add: () => VendorCreditsPage.addLine(), changed: () => VendorCreditsPage.recalc(), remove: true });
     },
 
     lineHtml(idx) {
@@ -204,6 +208,7 @@ const VendorCreditsPage = {
     async save(e) {
         e.preventDefault();
         const form = e.target;
+        if (!ZeroTotal.ask('Vendor Credit', VendorCreditsPage.recalc())) return;
         if (VendorCreditsPage.recalc() <= 0) {
             toast('Enter the amount of the credit: a quantity and rate on at least one line.', 'error');
             return;
@@ -245,7 +250,9 @@ const VendorCreditsPage = {
                 notes: form.notes.value || null,
                 class_id: classIdFromForm(form),
                 lines,
+                pending_attachments: PendingFiles.ids(),
             });
+            PendingFiles.saved();
             if ((typeof Replace !== 'undefined' && Replace.replacing(form))) toastPosted(`Vendor credit voided and replaced by vendor credit ${saved.credit_number || `#${saved.id}`}`);
             else toastPosted('Vendor credit created');
             // stock the return took below what was on hand (W-74): posted, and said

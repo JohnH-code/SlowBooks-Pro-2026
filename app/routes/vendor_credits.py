@@ -49,6 +49,7 @@ from app.services.inventory_service import get_inventory_asset_account_id
 from app.services.job_costing import line_cost_type
 from app.services.closing_date import check_closing_date
 from app.services.numbering import next_vendor_credit_number
+from app.services import pending_attachments
 from app.services.purchase_posting import (
     purchase_tax,
     expense_account_for,
@@ -102,6 +103,9 @@ def get_vendor_credit(vc_id: int, db: Session = Depends(get_db)):
 @router.post("", response_model=VendorCreditResponse, status_code=201)
 def create_vendor_credit(data: VendorCreditCreate, db: Session = Depends(get_db)):
     check_closing_date(db, data.date)
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached with the credit below
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     vendor = db.query(Vendor).filter(Vendor.id == data.vendor_id).first()
     if not vendor:
@@ -325,6 +329,8 @@ def create_vendor_credit(data: VendorCreditCreate, db: Session = Depends(get_db)
                 # return can say which one it is (as bills do, W-68)
                 memo=f"Vendor credit {vc.credit_number} line {line_no}",
             )
+    db.flush()
+    pending_attachments.bind(db, pending, "vendor_credit", vc.id)
 
     db.commit()
     db.refresh(vc)
@@ -443,6 +449,13 @@ def void_vendor_credit_unchecked(db: Session, vc: VendorCredit) -> None:
     from app.services.inventory_hooks import reverse_returns_for_vendor_credit
 
     check_closing_date(db, vc.date)
+
+    # A vendor credit the QuickBooks Online import carried onto 2000 with no
+    # posting: its amount comes back onto 2000 from QuickBooks' payable, so
+    # the A/P aging still equals 2000 (#713)
+    from app.services.qbo_export_import import void_carried_payable_posting
+
+    void_carried_payable_posting(db, credit=vc)
 
     for app_row in list(vc.applications):
         bill = (

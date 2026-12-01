@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Slowbooks Pro 2026 — Analytics SPA Page (Phase 9, inline integration)
+ * SlowBooks Pro 2026 — Analytics SPA Page (Phase 9, inline integration)
  *
  * Lives inside the main SPA shell as a hash-routed page (#/analytics),
  * following the same conventions as reports.js / bills.js / banking.js:
@@ -157,6 +157,7 @@ const AnalyticsPage = {
             <div class="analytics-section-title">Revenue Trend &mdash; Last 12 Months</div>
             <div class="analytics-card">
                 <div class="chart-wrap"><canvas id="chart-revenue-trend"></canvas></div>
+                ${data.revenue_trend_note ? `<div class="analytics-meta">${escapeHtml(data.revenue_trend_note)}</div>` : ''}
                 ${this._trendTable(data.revenue_trend)}
             </div>
 

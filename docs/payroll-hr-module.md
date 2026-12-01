@@ -40,10 +40,28 @@ the pay run counts the company's active employees and charges the employer
 share only from those sizes, Oregon by every employee (25 or more), Washington
 by the employees working in Washington (50 or more); the employee's share is
 withheld either way.
+Settings → Payroll and checks → Paid Leave Employer Share outranks the count
+per state (#825, `payroll_wa_pfml_employer_share`,
+`payroll_or_paid_leave_employer_share`): yes or no as ESD or OED determined,
+or `headcount` (the default) to follow the run's count. Set to yes or no, the
+stub and the run say which applied and why, and the run warns, naming the
+setting, when its headcount disagrees (`app/services/state_tax/employer_share.py`).
 
 ## State withholding
 
 All 50 states + DC: dedicated engines for WA / CA / NY / OR, a table-driven engine for the rest (`app/services/state_tax/tables.py`). Parameters, sources and the employee inputs (allowances, extra withholding, elected rate, local rate) are in [state-withholding.md](state-withholding.md). Reciprocity in `state_tax/reciprocity.py`.
+
+State unemployment tax (SUTA) is figured at one rate, `SUTA_RATE` in the
+install's `.env` file (a decimal; the default `0.012` is 1.2%), and that
+rate applies to every company and every state on that install. Before the
+first pay run, set it to the rate your state assigned you and restart the
+app; the file is `%LOCALAPPDATA%\SlowBooksPro\.env` in the Windows app,
+`~/Library/Application Support/SlowBooksPro/.env` in the macOS app, and
+the `.env` in the install folder on a Docker or native install.
+
+New Pay Run takes each hourly employee's total hours and pays them all at
+the regular rate. To pay overtime and double time, enter the hours as time
+entries, approve them, and tick **Use approved time entries** on the pay run.
 
 ## Onboarding, time entries and time off
 
@@ -147,9 +165,9 @@ the header and a tamper-evident audit hash in the footer. The SPA's
 | `GET, POST /api/payroll/forms/w2/{emp_id}/pdf?year=YYYY` | W-2 PDF + `document_audits` row |
 | `POST /api/payroll/forms/w3/{year}` | W-3 aggregate across all active employees (JSON) |
 | `GET, POST /api/payroll/forms/w3/{year}/pdf` | W-3 PDF |
-| `POST /api/payroll/forms/940/{year}` | Form 940 FUTA — first $7,000 per employee at 0.6% (6.0% less the full state credit). When the company's state is a credit-reduction state for the year (Schedule A: California 1.2% and the U.S. Virgin Islands 4.5% for 2025), the form adds line 11 and line 12 for it (2.31.3); every employee's wages are treated as paid in the company's state. Schedule A for 2026 is published in November and added then (JSON) |
+| `POST /api/payroll/forms/940/{year}` | Form 940 FUTA — first $7,000 per employee at 0.6% (6.0% less the full state credit). When the company's state is a credit-reduction state for the year (Schedule A: California 1.2% and the U.S. Virgin Islands 4.5% for 2025; for 2026 California 1.5% and the Virgin Islands nothing, having repaid its advances before November 10, 2026, per the Department of Labor's final determination, #809), the form adds line 11 and line 12 for it (2.31.3); every employee's wages are treated as paid in the company's state. Each later year's row is added when the Department of Labor posts its final list in November (JSON); `credit_reduction` (line 11), `credit_reduction_state` and `credit_reduction_rate` are the same as `GET /api/tax-forms/940`'s, and read `0.00`, null and `0` for a state with no reduction that year (#810) |
 | `GET, POST /api/payroll/forms/940/{year}/pdf` | Form 940 PDF |
-| `POST /api/payroll/forms/941/{year}/{quarter}` | Quarterly Form 941 figures: lines 1-3, 5a-5e, 6, 7 and 12 (JSON). Deposits and balance due (lines 11-13), Schedule B and Form 941-X are not produced |
+| `POST /api/payroll/forms/941/{year}/{quarter}` | Quarterly Form 941 figures: lines 1-3, 5a-5e, 6, 7 and 12 (JSON); a quarter other than 1 to 4 is a 422, "Quarter must be 1, 2, 3 or 4.", as a year outside 1900 to 9999 is (#810; it was a 400), here and on `/api/tax-forms` (941, SUI, liability). Deposits and balance due (lines 11-13), Schedule B and Form 941-X are not produced |
 | `GET, POST /api/payroll/forms/941/{year}/{quarter}/pdf` | Form 941 PDF |
 | `GET /api/document-audits` | List audit rows (newest first), filterable by `doc_type` + `doc_key` |
 | `GET /api/document-audits/{id}` | One audit row — for verifying a PDF by its footer ID |

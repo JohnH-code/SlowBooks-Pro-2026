@@ -61,6 +61,8 @@ TRANSACTION_KEYED_VOIDS = frozenset(
         # the WIP adjusting entry and its reversal (wip_posting)
         "wip_adjustment_void",
         "wip_reversal_void",
+        # an accrued job cost's reversal, voided with its accrual (#897)
+        "job_cost_reversal_void",
     }
 )
 
@@ -86,6 +88,20 @@ DOCUMENT_KEYED_VOIDS = {
         RestrictionRelease,
         RestrictionRelease.id,
         RestrictionRelease.transaction_id,
+    ),
+    # the void of a bill, vendor credit or bill payment the QuickBooks Online
+    # import carried onto 2000 with no posting (#713): it moves the amount off
+    # 2000, and the document has no transaction_id, so it voids no row here
+    "qbo_carry_bill_void": (Bill, Bill.id, Bill.transaction_id),
+    "qbo_carry_vendor_credit_void": (
+        VendorCredit,
+        VendorCredit.id,
+        VendorCredit.transaction_id,
+    ),
+    "qbo_carry_bill_payment_void": (
+        BillPayment,
+        BillPayment.id,
+        BillPayment.transaction_id,
     ),
     "functional_allocation_void": (
         FunctionalAllocation,

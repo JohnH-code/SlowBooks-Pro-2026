@@ -8,6 +8,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.services.terminology import said
 from app.database import get_db
 from app.models.bills import Bill, BillStatus, BillPayment, BillPaymentAllocation
 from app.models.contacts import Vendor
@@ -303,8 +304,19 @@ def create_bill_payment(
                 detail=f"Bill {bill.bill_number} belongs to a different vendor.",
             )
         if alloc_data.amount > float(bill.balance_due):
+            # in the words Receive payment uses for an invoice (W-192); the
+            # same bill twice is met here with what the first left due
             raise HTTPException(
-                status_code=400, detail="Allocation exceeds bill balance"
+                status_code=400,
+                detail=(
+                    f"${_q(Decimal(str(alloc_data.amount))):,.2f} is more than "
+                    f"the ${Decimal(str(bill.balance_due)):,.2f} still due on "
+                    + (
+                        f"bill {bill.bill_number}."
+                        if bill.bill_number
+                        else f"the bill of {bill.date:%b %d, %Y}."
+                    )
+                ),
             )
         discount = _q(alloc_data.discount)
         paying = _q(Decimal(str(alloc_data.amount)))
@@ -381,13 +393,22 @@ def create_bill_payment(
         payment, [a for _b, _d, a in discounts if a], _actor(db)
     )
 
-    # A payment of one bill carries that bill's memo, for the check's memo
-    # line (#602); a memo typed on the payment wins, and a payment of
-    # several bills leaves the memo for the person to type.
-    if not (data.notes or "").strip() and len(applied_bills) == 1:
+    # The check's memo line (#602) as Settings, Check Printing, Check memo
+    # chooses (#800): the bills' references, one bill's memo, or nothing.
+    # A memo typed on the payment wins, and stays editable before printing.
+    # John's build: a bill's GST/HST note lines never print as the memo.
+    if not (data.notes or "").strip() and applied_bills:
+        from app.services import check_memo
         from app.services.cheque_memo import cheque_memo
 
-        payment.notes = cheque_memo(applied_bills[0][0].notes) or None
+        payment.notes = (
+            cheque_memo(
+                check_memo.memo_for_bills(
+                    check_memo.choice(db), [b for b, _home in applied_bills], vendor.name
+                )
+            )
+            or None
+        )
 
     # Journal: DR AP, CR Bank — always; the accounts were resolved above
     if True:
@@ -482,7 +503,7 @@ def add_discount(
     if request is not None and request.query_params:
         key = next(iter(request.query_params.keys()))
         raise HTTPException(
-            status_code=422, detail=f"'{key}' is not a parameter this accepts."
+            status_code=422, detail=said("'{}' is not a parameter this accepts.", key)
         )
     replay = request_keys.reserve(
         db,
@@ -697,6 +718,14 @@ def void_bill_payment(bill_payment_id: int, db: Session = Depends(get_db)):
 
             # A statement line matched to this check goes back to review.
             release_statement_links(db, payment.transaction)
+
+    # A bill payment the QuickBooks Online import carried onto 2000 with no
+    # posting (an unapplied one, or a carried bill's paid part): its amount
+    # comes back onto 2000 from QuickBooks' payable, so the A/P aging still
+    # equals 2000 (#713)
+    from app.services.qbo_export_import import void_carried_payable_posting
+
+    void_carried_payable_posting(db, payment=payment)
 
     # The discounts taken with it go first (#664), then its own amounts.
     from app.services.early_pay_discounts import void_vendor_discounts

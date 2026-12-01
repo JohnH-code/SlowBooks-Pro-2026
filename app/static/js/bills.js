@@ -97,6 +97,7 @@ const BillsPage = {
                 <input type="file" id="bill-attach-file" aria-label="File to attach" style="font-size:11px;">
                 <button class="btn btn-sm btn-secondary" onclick="BillsPage.uploadAttachment(${bill.id})" style="margin-left:4px;">Upload</button>
             </div>
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('bill', bill.id)}
             <div class="form-actions">
                 ${bill.status !== 'void' ? `<button class="btn btn-primary" data-write onclick="BillsPage.showForm(${bill.id})">Edit</button>` : ''}
                 ${bill.status !== 'void' ? `<button class="btn btn-secondary" data-write title="Keep this bill as a memorized transaction, to enter again on a schedule" onclick="MemorizedPage.memorizeBill(${bill.id})">Memorize</button>` : ''}
@@ -176,15 +177,17 @@ const BillsPage = {
             ${p.discount_override_note ? `<div class="terms-note" style="margin:8px 0; padding:6px 10px; border-radius:4px; background:#fff4d6; color:#7a5500;">${escapeHtml(p.discount_override_note)}</div>` : ''}
             ${BillsPage._checkMemoHtml(p)}
             ${!p.is_voided && ahead > 0 ? `<p style="font-size:11px; color:var(--text-muted);">${formatCurrency(ahead)} paid ahead, not applied to a bill.</p>` : ''}
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('bill_payment', p.id)}
             <div class="form-actions">
                 ${p.is_voided ? '' : `${BillsPage._printCheckButton(p, true)}<button data-destructive type="button" class="btn btn-danger" onclick="BillsPage.voidBillPayment(${p.id}, ${firstBill})">Void</button>`}
                 <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`);
     },
 
-    // The check's memo line, editable before the check prints (#602): a
-    // payment of one bill starts with that bill's memo, a payment of
-    // several starts blank. Only a payment that prints a check shows it.
+    // The check's memo line, editable before the check prints (#602): it
+    // starts as Settings, Check Printing, Check memo chooses (#800), the
+    // bills' invoice numbers, one bill's memo or nothing. Only a payment
+    // that prints a check shows it.
     _checkMemoHtml(p) {
         const byCheck = !p.method || p.method === 'check' || !!p.check_number;
         if (p.is_voided || !byCheck) return '';
@@ -466,6 +469,7 @@ const BillsPage = {
         BillsPage._formBillId = bill ? bill.id : null;
         const terms = bill && bill.terms ? bill.terms : 'Net 30';
         await PaymentTerms.load();
+        PendingFiles.reset();  // files attached before the first save (#796)
 
         openModal(bill ? `Edit Bill ${bill.bill_number}` : 'Enter Bill', `
             <div class="bill-with-summary"><div class="bill-with-summary__form">
@@ -499,14 +503,15 @@ const BillsPage = {
                 </div>
                 <div class="form-group" style="margin-top:12px;"><label>Notes</label>
                     <textarea name="notes">${bill ? escapeHtml(bill.notes || '') : ''}</textarea></div>
+                ${bill ? '' : PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="ScanHelper.discard(); closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">${bill ? 'Save Changes' : 'Save Bill'}</button>
                 </div>
             </form></div>
-            <aside id="bill-vendor-summary" class="bill-vendor-summary" aria-label="Vendor summary" aria-live="polite" hidden></aside></div>`, { wide: true });
+            <aside id="bill-vendor-summary" class="bill-vendor-summary" aria-label="Vendor summary" aria-live="polite" hidden></aside></div>`, { wide: true, onClose: () => PendingFiles.discard() });
         BillsPage._summaryFor = null;
-        typeof LineOrder !== 'undefined' && LineOrder.attach('#bill-lines', { add: () => BillsPage.addLine(), changed: () => BillsPage.recalc() });
+        typeof LineOrder !== 'undefined' && LineOrder.attach('#bill-lines', { add: () => BillsPage.addLine(), changed: () => BillsPage.recalc(), remove: true });
         BillsPage.termsHint();
         if (bill) {
             const vendorSel = document.getElementById('bill-vendor');
@@ -799,24 +804,23 @@ const BillsPage = {
     },
     splitApply(row, res) {
         const baseDesc = row.querySelector('.line-desc')?.value || '';
-        let anchor = row;
-        res.lines.forEach((ln, n) => {
-            const clone = row.cloneNode(true);
+        const shares = res.lines.map((ln, n) => {
+            // a line of its own: its pickers plain again, its choices kept
+            const clone = LineOrder.cloneRow(row);
             clone.dataset.billline = BillsPage.lineCount++;
             // the stored line is the first share; the others are new lines,
             // so only it keeps the line's id (an id sent twice is refused)
             if (n > 0) clone.dataset.lineId = '';
-            row.querySelectorAll('select').forEach((sel, k) => { clone.querySelectorAll('select')[k].value = sel.value; });
             clone.querySelector('.line-desc').value = `${baseDesc} (${res.rule_name}: ${Nonprofit.label(ln.function) || ln.class_name || 'share'})`;
             clone.querySelector('.line-qty').value = 1;
             clone.querySelector('.line-rate').value = Number(ln.amount).toFixed(2);
             const fund = clone.querySelector('.line-function-fund'); if (fund) fund.value = ln.class_id || '';
             const fn = clone.querySelector('.line-function'); if (fn) fn.value = ln.function || '';
-            anchor.insertAdjacentElement('afterend', clone);
-            anchor = clone;
+            return clone;
         });
-        row.remove();
-        BillsPage.recalc();
+        // the shares take the line's place: every line named by its place
+        // again, the keyboard on the first share's Split
+        LineOrder.replaceRow(row, shares, () => BillsPage.recalc(), row.querySelector('.np-split'));
     },
 
     addLine(line = null) {
@@ -876,8 +880,10 @@ const BillsPage = {
         e.preventDefault();
         const form = e.target;
         const { lines, missing } = BillsPage.collectLines();
-        // A bill for $0.00 is refused (item picks used to leave the rate at
-        // 0 and save one silently — W-M1).
+        // A bill for $0.00 is asked about like every document's, and then
+        // refused (item picks used to leave the rate at 0 and save one
+        // silently — W-M1).
+        if (!ZeroTotal.ask('Bill', BillsPage.recalc())) return;
         if (BillsPage.recalc() <= 0) {
             toast('Enter what the vendor charged: an amount, or a quantity and rate, on at least one line.', 'error');
             return;
@@ -912,7 +918,8 @@ const BillsPage = {
                 // stock already sold that the edit took below zero (W-67): posted, and said
                 for (const w of (saved && saved.warnings) || []) toast(w, 'warning');
             } else {
-                const result = await API.post('/bills', body);
+                const result = await API.post('/bills', { ...body, pending_attachments: PendingFiles.ids() });
+                PendingFiles.saved();
                 await ScanHelper.attachAfterSave('bill', result.id);
                 toastPosted('Bill saved');
                 // use tax owed at a rate of 0: posted, and said
@@ -1072,9 +1079,8 @@ const BillsPage = {
                     <tbody>${billRows}</tbody>
                 </table></div>
                 <div class="form-group" id="pay-discount-account-row" hidden style="margin-top:8px; max-width:360px;">
-                    <label for="pay-discount-account">Discount account</label>
-                    <select id="pay-discount-account" data-no-search>${PaymentTerms.discountAccountOptions(allAccounts, 'purchases')}</select>
-                    <div class="hint">Where the discounts we take post, as a vendor credit applied to each bill.</div></div>
+                    <label for="pay-discount-account">Discount account ${hint('Where the discounts we take post, as a vendor credit applied to each bill.', 'Discount account')}</label>
+                    <select id="pay-discount-account" data-no-search>${PaymentTerms.discountAccountOptions(allAccounts, 'purchases')}</select></div>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Pay Selected Bills</button>

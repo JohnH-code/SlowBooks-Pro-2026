@@ -659,9 +659,8 @@ function run(isCon){
   const views=ctx.ReportsPage._cards().map(c=>c.view);
   // pins reorder: pin a card and confirm it precedes an unpinned one
   ctx.ReportsPage._pins=['job-cost-by-vendor'];
-  const grid=ctx.ReportsPage._cardGrid();
-  const pinned=grid.indexOf('report-card-job-cost-by-vendor');
-  const unpinned=grid.indexOf('report-card-wip-schedule');
+  const pinned=ctx.ReportsPage._starredGrid().indexOf('report-card-job-cost-by-vendor');
+  const unpinned=ctx.ReportsPage._allGrid().indexOf('report-card-wip-schedule');
   return {views, pinned, unpinned};
 }
 console.log(JSON.stringify({con:run(true), biz:run(false)}));
@@ -686,17 +685,12 @@ console.log(JSON.stringify({con:run(true), biz:run(false)}));
     added = ["cost-to-complete-forecast", "commitment-status"]
     assert all(v in res["con"]["views"] for v in five + added)
     assert all(v not in res["biz"]["views"] for v in five + added)
-    # the Construction group leads: three existing, then the five new
-    assert (
-        res["con"]["views"][:8]
-        == [
-            "job-profitability",
-            "job-budget-vs-actual",
-            "profit-loss-by-job",
-        ]
-        + five
-    )
-    # a pinned card precedes an unpinned one in the rendered grid
+    # the job reports sit together in the Jobs section (#936), alphabetical
+    views = res["con"]["views"]
+    jobs = views[views.index("buyout") : views.index("wip-schedule") + 1]
+    assert set(five + added) <= set(jobs)
+    assert "profit-loss-by-job" not in jobs
+    # a starred card is in the starred grid, an unstarred one under All reports
     assert res["con"]["pinned"] >= 0 and res["con"]["unpinned"] >= 0
     assert res["con"]["pinned"] < res["con"]["unpinned"]
 
@@ -1852,6 +1846,12 @@ _AS_OF_REPORTS = {
     "commitments": lambda db, **kw: job_reports.commitment_status(
         db, as_of=kw.pop("as_of"), **kw
     ),
+    "cost_to_complete": lambda db, **kw: job_reports.cost_to_complete(
+        db, as_of=kw.pop("as_of"), **kw
+    ),
+    "ctc_forecast": lambda db, **kw: job_reports.ctc_forecast_report(
+        db, as_of=kw.pop("as_of"), **kw
+    ),
     "vendor": lambda db, **kw: job_reports.job_cost_by_vendor(
         db, end_date=kw.pop("as_of"), **kw
     ),
@@ -1873,6 +1873,26 @@ def test_as_of_reports_keep_a_job_closed_after_the_date(
     assert run(db_session, as_of=date(2026, 10, 1))["jobs"] == []
     wip = job_reports.wip_schedule(db_session, as_of=date(2026, 7, 1))
     assert job.id in [r["job_id"] for r in wip["rows"]]
+
+
+@pytest.mark.parametrize("name", sorted(_AS_OF_REPORTS))
+def test_as_of_reports_read_a_job_closed_on_the_date_as_closed(
+    db_session, seed_accounts, name
+):
+    """A job closed on a day is closed as of that day: the report dated the
+    day before keeps it as open, the reports dated the close day and the day
+    after leave it out, the same as the WIP schedule."""
+    job = _closed_later_job(db_session)  # closed 2026-09-01
+    run = _AS_OF_REPORTS[name]
+    assert [j["job_id"] for j in run(db_session, as_of=date(2026, 8, 31))["jobs"]] == [
+        job.id
+    ]
+    assert run(db_session, as_of=date(2026, 9, 1))["jobs"] == []
+    assert run(db_session, as_of=date(2026, 9, 2))["jobs"] == []
+    on_day = job_reports.wip_schedule(db_session, as_of=date(2026, 9, 1))
+    assert job.id not in [r["job_id"] for r in on_day["rows"]]
+    day_before = job_reports.wip_schedule(db_session, as_of=date(2026, 8, 31))
+    assert job.id in [r["job_id"] for r in day_before["rows"]]
 
 
 @pytest.mark.parametrize("name", sorted(_AS_OF_REPORTS))
@@ -1982,8 +2002,12 @@ _ROUTES = (
     "/api/reports/job-budget-vs-actual/print",
     "/api/reports/ar-aging",
     "/api/reports/ar-aging/csv",
+    "/api/reports/ar-aging/pdf",
+    "/api/reports/ar-aging/print",
     "/api/reports/ap-aging",
     "/api/reports/ap-aging/csv",
+    "/api/reports/ap-aging/pdf",
+    "/api/reports/ap-aging/print",
     "/api/field-tickets",
     "/api/estimates",
     "/api/reports/retainage",

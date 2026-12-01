@@ -27,6 +27,7 @@ from app.services.check_numbers import (
 from app.services.cheque_memo import cheque_memo
 from app.services.closing_date import check_closing_date
 from app.services import bank_check_details
+from app.services import check_memo as check_memo_service
 from app.services.pdf_service import (
     blank_stock,
     generate_check_pdf,
@@ -78,7 +79,18 @@ def vendor_address_fields(vendor) -> dict:
     lines = street + ([last] if last else [])
     if not lines:
         return {"payee_address": []}
-    return {"payee_address": [vendor.name, *lines] if vendor.name else lines}
+    name = vendor_payee(vendor)
+    return {"payee_address": [name, *lines] if name else lines}
+
+
+def vendor_payee(vendor) -> str:
+    """The name a check prints for a vendor (#1004): its company name when
+    one is set, else its name. A vendor's name is often the short form the
+    list sorts by (RILEYS), and the check must name the payee the bank
+    knows (RILEY'S JERKY)."""
+    if vendor is None:
+        return ""
+    return (getattr(vendor, "company", None) or "").strip() or (vendor.name or "")
 
 
 def register_check_data(db: Session, txn_id: int) -> dict:
@@ -138,8 +150,18 @@ def register_check_data(db: Session, txn_id: int) -> dict:
     # entry saved with a vendor and no payee text does not print a blank Pay
     # to line over the vendor's address (#733).
     payee = payees_for(db, [txn]).get(txn.id, "") or ""
-    if not payee and vendor is not None:
-        payee = vendor.name or ""
+    # an entry saved with a vendor and no payee text carries the vendor's
+    # name as its payee; the check prints the company name then (#1004). A
+    # payee typed differently on the entry is kept as typed.
+    stored_payee = payee
+    if vendor is not None and (not payee or payee == (vendor.name or "")):
+        payee = vendor_payee(vendor)
+    # the names that are "the payee" and never print as a memo or a stub
+    # suffix (#1023): what prints, what the entry stored, the vendor's own
+    # name (an expense with no memo stores it as its descriptions)
+    payee_words = {
+        w for w in (payee, stored_payee, (vendor.name if vendor else "") or "") if w
+    }
     # the stub lists what the check paid: the category of each line, with
     # its memo when the line carries one of its own. A credit line is a
     # refund netted against the check (#387), shown as a negative amount so
@@ -155,7 +177,7 @@ def register_check_data(db: Session, txn_id: int) -> dict:
             continue
         name = ln.account.name if ln.account else ""
         memo = (ln.description or "").strip()
-        if memo and memo != payee and memo != name:
+        if memo and memo not in payee_words and memo != name:
             name = f"{name} — {memo}" if name else memo
         amount = debit if debit > 0 else -credit
         details.append({"description": name or "Payment", "amount": amount})
@@ -170,7 +192,7 @@ def register_check_data(db: Session, txn_id: int) -> dict:
         "date": txn.date,
         "amount": bank_line.credit,
         "check_number": number,
-        "memo": "" if memo == payee else cheque_memo(memo),
+        "memo": "" if memo in payee_words else cheque_memo(memo),
         "details": details,
         "bank_account": bank_line.account.name,
         "bank_account_id": bank_line.account.id,
@@ -185,7 +207,7 @@ def bill_payment_check_data(db: Session, bp: BillPayment) -> dict:
     each bill it paid on the stub, shared by the single and the batch print."""
     vendor = db.query(Vendor).filter(Vendor.id == bp.vendor_id).first()
     check_data = {
-        "payee": vendor.name if vendor else "Unknown",
+        "payee": vendor_payee(vendor) if vendor else "Unknown",
         "date": bp.date,
         "amount": bp.amount,
         "check_number": bp.check_number or "",
@@ -282,10 +304,13 @@ _SAMPLE_BANK = {
 def test_print_check(
     check_stock: str = Query(default=None),
     check_position: str = Query(default=None),
+    check_memo: str = Query(default=None),
     check_nudge_x_in: str = Query(default=None),
     check_nudge_y_in: str = Query(default=None),
     check_blank_stock: str = Query(default=None),
     check_micr_amount: str = Query(default=None),
+    check_amount_no_dollar_sign: str = Query(default=None),
+    check_amount_asterisk_fill: str = Query(default=None),
     check_field_layout: str = Query(default=None),
     db: Session = Depends(get_db),
 ):
@@ -301,7 +326,9 @@ def test_print_check(
     it prints sample bank details and a sample MICR line, never a saved
     account's, so a test print is never a check a bank would take. The
     per-field layout (#749, check_field_layout) is sent the same way, as
-    its JSON."""
+    its JSON, and so are the dollar sign on the amount (#799,
+    check_amount_no_dollar_sign) and its asterisks (#1239,
+    check_amount_asterisk_fill)."""
     check_data = {
         "payee": "Sample Payee",
         "date": date.today(),
@@ -328,9 +355,18 @@ def test_print_check(
                 detail="check_position must be one of: bottom, top",
             )
         company["check_position"] = check_position
+    # The sample memo follows the Check memo choice (#800), the form's
+    # unsaved one when it is sent.
+    if check_memo is not None and check_memo not in check_memo_service.CHOICES:
+        raise HTTPException(status_code=422, detail=check_memo_service.REFUSAL)
+    check_data["memo"] = check_memo_service.SAMPLE[
+        check_memo or check_memo_service.choice(db)
+    ]
     for key, value in (
         ("check_blank_stock", check_blank_stock),
         ("check_micr_amount", check_micr_amount),
+        ("check_amount_no_dollar_sign", check_amount_no_dollar_sign),
+        ("check_amount_asterisk_fill", check_amount_asterisk_fill),
     ):
         if value is not None:
             if value not in ENUM_SETTINGS[key]:
@@ -460,7 +496,7 @@ def unprinted_checks(
     _bank_account(db, bank_account_id)
     payments = unprinted_payments(db, bank_account_id)
     vendors = {
-        v.id: v.name
+        v.id: vendor_payee(v)
         for v in db.query(Vendor).filter(Vendor.id.in_({p.vendor_id for p in payments}))
     }
     return {
@@ -477,6 +513,24 @@ def unprinted_checks(
             for p in payments
         ],
     }
+
+
+def _closed_period_refusal(db: Session, pid: int) -> str | None:
+    """The refusal for a live, unnumbered check left off the print list
+    because it is dated on or before the closing date, or None."""
+    from app.services.closing_date import get_closing_date
+
+    closing = get_closing_date(db)
+    bp = db.get(BillPayment, pid) if closing is not None else None
+    if bp is None or bp.is_voided or (bp.check_number or "").strip():
+        return None
+    if bp.date is None or bp.date > closing:
+        return None
+    return (
+        f"Bill payment {pid} is dated {bp.date}, on or before the closing "
+        f"date ({closing}), so it is not printed here: numbering it would "
+        "change a closed period."
+    )
 
 
 @router.post("/print-batch")
@@ -513,6 +567,13 @@ def print_check_batch(
     for pid in ids:
         bp = waiting.get(pid)
         if bp is None:
+            # one dated in a closed period is left off the list: say that,
+            # with the closing date, not "paid another way" (#813). A 400
+            # like the rest: the closing-date password does not put it back
+            # on the list.
+            closed = _closed_period_refusal(db, pid)
+            if closed:
+                raise HTTPException(status_code=400, detail=closed)
             raise HTTPException(
                 status_code=400,
                 detail=(

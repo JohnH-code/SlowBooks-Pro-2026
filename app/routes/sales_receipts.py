@@ -13,17 +13,19 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.services.settings_service import default_sales_tax_rate
 from app.database import get_db
 from app.models.accounts import Account
 from app.models.contacts import Customer
 from app.models.invoices import Invoice
 from app.routes.invoices.crud import create_invoice, get_invoice, list_invoices
-from app.routes.invoices.helpers import _compute_totals
+from app.routes.invoices.helpers import _compute_totals, negative_sale_sentence
 from app.routes.invoices.lifecycle import void_invoice
 from app.routes.payments import create_payment
 from app.schemas.invoices import InvoiceCreate, InvoiceResponse
 from app.schemas.payments import PaymentAllocationCreate, PaymentCreate
 from app.schemas.sales_receipts import SalesReceiptCreate, SalesReceiptResponse
+from app.services import pending_attachments
 from app.services.donor_documents import document_label
 from app.services.jobs_service import refuse_other_customers_jobs
 from app.services.terminology import terms_from_db
@@ -85,12 +87,36 @@ def list_sales_receipts(
 
 @router.post("", response_model=SalesReceiptResponse, status_code=201)
 def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)):
+    """Enter a sales receipt: the invoice and its full payment in one step.
+    Answers `{invoice, payment, customer_name, warnings}`: the invoice as
+    GET /api/invoices/{id} answers it, the payment, the customer's name as
+    the list answers it, and a sentence for each stock item the sale took
+    past what was on hand."""
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached to the receipt once its payment is in
+    pending = pending_attachments.take(db, data.pending_attachments)
     # Validate up front so nothing is written on inputs the payment step
     # would reject after the invoice already exists: a $0 payment is
     # refused by the payments route, and a bad deposit account would only
     # surface when its journal posts.
-    _, _, total = _compute_totals(data.lines, data.tax_rate)
-    if total <= 0:
+    # No rate sent: the company's Default Tax Rate, as the form starts one
+    # (#1129); a rate sent, 0 included, is kept.
+    if data.tax_rate is None:
+        data.tax_rate = default_sales_tax_rate(db)
+    subtotal, _, total = _compute_totals(data.lines, data.tax_rate)
+    # Discounts past the other lines: said as such, not "must be positive".
+    # Only the subtotal is judged here, since the lines' tax flags are not
+    # settled until the invoice step (resolve_line_taxable), which refuses
+    # a taxable discount past the taxed lines in its own sentence. So a
+    # subtotal above zero that a negative tax takes to zero or below goes
+    # on to that step: with the flags settled, either the tax is below zero
+    # (refused there with that sentence) or the total is above zero.
+    if subtotal < 0:
+        raise HTTPException(
+            status_code=422,
+            detail=negative_sale_sentence(data.lines, 0, subtotal, "sales receipt"),
+        )
+    if total <= 0 and subtotal <= 0:
         raise HTTPException(
             status_code=400,
             detail="Sales receipt total must be positive; add at least one "
@@ -134,6 +160,7 @@ def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)
             notes=data.notes,
             class_id=data.class_id,
             job_id=data.job_id,
+            tax_exempt=data.tax_exempt,
             currency=data.currency,
             exchange_rate=data.exchange_rate,
             fair_value_amount=data.fair_value_amount,
@@ -146,26 +173,31 @@ def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)
     invoice.is_sales_receipt = True
     db.commit()
 
+    # a sales receipt posts its payment as it always has: the customer
+    # deposit and retainer checks (#1237) are Receive Payment's alone
+    from app.services.customer_deposit_accounts import not_checked
+
     try:
-        pay_resp = create_payment(
-            PaymentCreate(
-                customer_id=customer_id,
-                date=data.date,
-                amount=inv_resp.total,
-                method=data.method,
-                check_number=data.check_number,
-                reference=data.reference,
-                deposit_to_account_id=data.deposit_to_account_id,
-                currency=data.currency,
-                exchange_rate=data.exchange_rate,
-                allocations=[
-                    PaymentAllocationCreate(
-                        invoice_id=inv_resp.id, amount=inv_resp.total
-                    )
-                ],
-            ),
-            db,
-        )
+        with not_checked():
+            pay_resp = create_payment(
+                PaymentCreate(
+                    customer_id=customer_id,
+                    date=data.date,
+                    amount=inv_resp.total,
+                    method=data.method,
+                    check_number=data.check_number,
+                    reference=data.reference,
+                    deposit_to_account_id=data.deposit_to_account_id,
+                    currency=data.currency,
+                    exchange_rate=data.exchange_rate,
+                    allocations=[
+                        PaymentAllocationCreate(
+                            invoice_id=inv_resp.id, amount=inv_resp.total
+                        )
+                    ],
+                ),
+                db,
+            )
     except Exception:
         # The invoice committed but its payment didn't: void the invoice so
         # a failed receipt never leaves a stray open balance, then surface
@@ -176,10 +208,17 @@ def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)
         except Exception:
             pass
         raise
+    # the receipt's files: on the receipt (its invoice), now that the whole
+    # of it is saved; a receipt voided above leaves them on the form
+    pending_attachments.bind(db, pending, "invoice", inv_resp.id)
+    db.commit()
 
     # the invoice step's stock warnings (#642) ride on the receipt's answer
+    invoice_out = get_invoice(inv_resp.id, db)
     return SalesReceiptResponse(
-        invoice=get_invoice(inv_resp.id, db),
+        invoice=invoice_out,
         payment=pay_resp,
+        customer_name=invoice_out.customer_name,
         warnings=inv_resp.warnings,
+        tax_note=inv_resp.tax_note,
     )

@@ -11,7 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field
 from sqlalchemy.exc import IntegrityError
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from app.database import get_db
@@ -21,6 +21,7 @@ from app.routes.invoices.helpers import (
     confirm_credit_limit,
     confirm_zero_total,
     opening_status,
+    refuse_negative_sale,
     resolve_line_taxable,
 )
 from app.routes._helpers import (
@@ -30,18 +31,26 @@ from app.routes._helpers import (
 )
 from app.routes.invoice_messages import default_message_body
 from app.services.audit import audited_bulk_delete
+from app.services import pending_attachments
 from app.services.payment_terms import DocumentTerms, term_id_for
 from app.services.job_costing import line_cost_type, budgets_from_estimate
 from app.services.estimating import (
     estimate_totals,
     estimate_document_totals,
     is_included_line,
+    presentation_style,
+    priced_rate,
     uncoded_lines,
     uncoded_warning,
     markup_parts,
 )
 from app.services.sub_customers import invoice_addresses
-from app.services.terminology import terms_from_db
+from app.services.terminology import AsWritten, terms_from_db
+from app.services.tax_exemption import (
+    note_certificate,
+    refresh_certificate_copy,
+    settle_tax_exempt,
+)
 from app.models.estimates import Estimate, EstimateLine, EstimateStatus
 from app.models.invoices import Invoice, InvoiceLine
 from app.models.contacts import Customer
@@ -54,18 +63,25 @@ from app.schemas.estimates import (
     EstimateResponse,
     EstimateAccept,
     EstimateLost,
+    EstimateVoid,
     totals_from_dict,
+    without_cost_side,
 )
-from app.schemas.common import StrictModel
+from app.schemas.common import StrictModel, check_line_fits
 from app.schemas.invoices import InvoiceResponse, ZeroTotalConfirmation
 from app.services.pdf_service import generate_estimate_pdf
 from app.services.numbering import next_estimate_number, next_invoice_number
-from app.services.settings_service import get_all_settings as get_settings, set_setting
+from app.services.settings_service import (
+    default_sales_tax_rate,
+    get_all_settings as get_settings,
+    set_setting,
+)
 from app.services.request_utils import content_disposition
 from app.services.accounting import (
     _q,
     compute_line_totals,
 )
+from app.routes._roles import sees_estimate_cost
 from app.services.jobs_service import (
     own_job,
     refuse_other_customers_jobs,
@@ -81,6 +97,62 @@ _ADDRESS_PARTS = ("address1", "address2", "city", "state", "zip")
 # tries to re-price or re-scope it — its numbers are the locked budget (#551).
 _SETTLED_MSG = "A settled estimate can't be repriced or re-scoped; make a new one or a change order."
 
+
+def _refuse_void(estimate: Estimate, doing: str) -> None:
+    """A void estimate is kept as it was (#1128): nothing changes it again."""
+    if estimate.status == EstimateStatus.VOID:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "voided_estimate",
+                "message": (
+                    f"Estimate {estimate.estimate_number} is void; a void "
+                    f"estimate can't be {doing}."
+                ),
+            },
+        )
+
+
+def _void_blocker(db: Session, estimate: Estimate) -> Optional[str]:
+    """Why this estimate can't be voided, or None: something else is built
+    on it (#1128). A converted estimate is an invoice now; an accepted one
+    may be a job's contract, its schedule of values or its locked budget,
+    which change orders and pay applications build on."""
+    number = estimate.estimate_number
+    t = terms_from_db(db)
+    if (
+        estimate.status == EstimateStatus.CONVERTED
+        or estimate.converted_invoice_id is not None
+    ):
+        inv = estimate.converted_invoice
+        became = f"{t('Invoice')} {inv.invoice_number}" if inv else f"an {t('invoice')}"
+        return (
+            f"Estimate {number} became {became}, so it can't be voided; void "
+            f"the {t('invoice')} if the sale was made in error."
+        )
+    job = db.query(Job).filter(Job.contract_estimate_id == estimate.id).first()
+    if job is None:
+        sov = (
+            db.query(SovLine).filter(SovLine.source_estimate_id == estimate.id).first()
+        )
+        job = db.get(Job, sov.job_id) if sov is not None else None
+    if job is not None:
+        return (
+            f"Estimate {number} is the contract of {job.name}, and its schedule "
+            "of values and pay applications are built on it, so it can't be "
+            "voided."
+        )
+    budget = db.query(JobBudget).filter(JobBudget.estimate_id == estimate.id).first()
+    if budget is not None:
+        job = db.get(Job, budget.job_id)
+        name = job.name if job is not None else "its job"
+        return (
+            f"Estimate {number} is the budget of {name}: accepting it set the "
+            "budget that change orders build on, so it can't be voided."
+        )
+    return None
+
+
 # Fields frozen once an estimate is settled (notes/expiration stay editable).
 _FROZEN_ON_SETTLE = {
     "customer_id",
@@ -91,6 +163,7 @@ _FROZEN_ON_SETTLE = {
     "fee_pct",
     "bond_pct",
     "markup_allowances",
+    "tax_exempt",
 }
 
 
@@ -101,18 +174,50 @@ def _customer_bill_to(customer) -> dict:
 _MARKUP_PCTS = ("gc_pct", "insurance_pct", "fee_pct", "bond_pct")
 
 
-def _enforce_at_cost(lines, is_construction: bool) -> None:
-    """In a construction company the estimate lines stay AT COST (#551): a
-    base or alternate line that carries a unit cost gets rate = unit cost, so
-    its amount is quantity × unit cost and the markups are the only margin.
-    Allowances and unit-price lines keep their rate. Business and Nonprofit
-    estimates are untouched — their Cost column is the budget side and the
-    rate is what they charge."""
-    if not is_construction:
-        return
-    for ln in lines:
-        if ln.line_kind in ("base", "alternate") and ln.unit_cost is not None:
-            ln.rate = Decimal(str(ln.unit_cost))
+def _enforce_at_cost(lines, is_construction: bool) -> list[str]:
+    """The construction pricing rule, driven by the line alone. A base or
+    alternate line that carries a unit cost is priced from it: at cost (#551)
+    when it has no markup of its own, else unit cost × (1 + markup_pct / 100)
+    to the rate's four places (#774). Allowances and unit-price lines keep
+    their rate. Any other line keeps the markup it carries without being
+    priced by it (no unit cost, an allowance or unit price, or a Business or
+    Nonprofit estimate, whose rate is what they charge), so a company that
+    switches type and back, or a line whose kind goes and comes back, still
+    has the rule that priced it. Returns a sentence for each line sent with a
+    price a cent or more above its cost and no markup, which is priced at
+    cost: a client written before markup_pct existed is told rather than
+    repriced quietly."""
+    warnings = []
+    for n, ln in enumerate(lines, start=1):
+        priced = (
+            is_construction
+            and ln.line_kind in ("base", "alternate")
+            and ln.unit_cost is not None
+        )
+        if not priced:
+            continue
+        # a rate left off is 0, never above cost, so it never warns
+        sent = ln.rate
+        if ln.markup_pct is not None:
+            # the rate the markup gives must fit, at any quantity (a markup
+            # kept on a line it does not price is never checked)
+            marked_up = Decimal(str(ln.unit_cost)) * (
+                1 + ln.markup_pct / Decimal("100")
+            )
+            try:
+                check_line_fits(Decimal("1"), marked_up)
+                check_line_fits(ln.quantity, marked_up)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"Line {n}: {exc}")
+        ln.rate = priced_rate(ln.unit_cost, ln.markup_pct)
+        over = abs(Decimal(str(sent))) - abs(ln.rate)
+        if ln.markup_pct is None and over >= Decimal("0.01"):
+            warnings.append(
+                f"Line {n} came with no markup, so it is priced at its cost "
+                f"({ln.rate:,.2f}), not the {sent:,.2f} sent. Send its "
+                "markup_pct to price it above cost."
+            )
+    return warnings
 
 
 def _locked_a_budget(db: Session, estimate: Estimate) -> bool:
@@ -154,6 +259,7 @@ _LINE_FIELDS = (
     "cost_code_id",
     "cost_type",
     "unit_cost",
+    "markup_pct",
     "trade_package_id",
     "line_kind",
     "unit",
@@ -180,7 +286,9 @@ def _lines_changed(db: Session, estimate: Estimate, sent_lines) -> bool:
     get the same settling a save gives them (tax flag, at-cost rate, cost
     type) on copies, so an unchanged form payload compares equal."""
     sent = [ln.model_copy() for ln in sent_lines]
-    resolve_line_taxable(db, sent, db.get(Customer, estimate.customer_id))
+    resolve_line_taxable(
+        db, sent, db.get(Customer, estimate.customer_id), estimate.tax_exempt
+    )
     _enforce_at_cost(sent, terms_from_db(db).is_construction)
     for ln in sent:
         ln.cost_type = line_cost_type(db, ln.cost_code_id, ln.cost_type)
@@ -226,13 +334,28 @@ def _estimate_response(est: Estimate) -> EstimateResponse:
     resp.totals = totals_from_dict(estimate_totals(est))
     resp.uncoded_lines = uncoded_lines(est)
     db = object_session(est)
+    is_construction = db is not None and terms_from_db(db).is_construction
     resp.bills_by_pay_app = bool(
-        db is not None
+        is_construction
         and est.job_id is not None
-        and terms_from_db(db).is_construction
         and _pay_app_job_ids(db, [est.job_id])
     )
+    if is_construction:
+        resp.style = presentation_style(est, get_settings(db).get("estimate_style"))
     return resp
+
+
+def _shown_to(request: Request, shown):
+    """An estimate read (one or the list) as this sign-in or token may read
+    it: whole for a bookkeeper or an administrator; without the cost side
+    (ESTIMATE_COST_FIELDS) for a read-only or accountant one (#824)."""
+    if sees_estimate_cost(request):
+        return shown
+    if isinstance(shown, list):
+        data = [r.model_dump(mode="json") for r in shown]
+    else:
+        data = shown.model_dump(mode="json")
+    return JSONResponse(without_cost_side(data))
 
 
 def _accept_estimate(db: Session, estimate: Estimate, job_id: Optional[int]):
@@ -240,6 +363,7 @@ def _accept_estimate(db: Session, estimate: Estimate, job_id: Optional[int]):
     POST /accept endpoint and a PUT that sets status=accepted, so there is one
     code path. The budget is seeded (manual rows win) and the estimate's own
     rows are marked locked; from then on only a change order moves them."""
+    _refuse_void(estimate, "accepted")
     if estimate.status == EstimateStatus.CONVERTED:
         raise HTTPException(status_code=409, detail="Estimate already converted")
     if estimate.status == EstimateStatus.ACCEPTED:
@@ -298,6 +422,7 @@ def _accept_estimate(db: Session, estimate: Estimate, job_id: Optional[int]):
     dependencies=[Depends(refuse_unknown_filters)],
 )
 def list_estimates(
+    request: Request,
     status: str = None,
     customer_id: int = None,
     skip: int = 0,
@@ -316,7 +441,7 @@ def list_estimates(
         if word not in [s.value for s in EstimateStatus]:
             raise HTTPException(
                 status_code=422,
-                detail="status must be one of pending, accepted, lost, converted.",
+                detail="status must be one of pending, accepted, lost, converted, void.",
             )
         q = q.filter(Estimate.status == word)
     if customer_id:
@@ -339,11 +464,11 @@ def list_estimates(
             resp.customer_name = est.customer.name
         resp.bills_by_pay_app = est.job_id in pay_app_jobs
         results.append(resp)
-    return results
+    return _shown_to(request, results)
 
 
 @router.get("/{estimate_id}", response_model=EstimateResponse)
-def get_estimate(estimate_id: int, db: Session = Depends(get_db)):
+def get_estimate(request: Request, estimate_id: int, db: Session = Depends(get_db)):
     est = (
         db.query(Estimate)
         .options(
@@ -357,11 +482,14 @@ def get_estimate(estimate_id: int, db: Session = Depends(get_db)):
     )
     if not est:
         raise HTTPException(status_code=404, detail="Estimate not found")
-    return _estimate_response(est)
+    return _shown_to(request, _estimate_response(est))
 
 
 @router.post("", response_model=EstimateResponse, status_code=201)
 def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached with the estimate below
+    pending = pending_attachments.take(db, data.pending_attachments)
     customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -372,7 +500,14 @@ def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
     # The estimate is addressed to the customer, as an invoice is; it was
     # never filled, so its PDF and the invoice it became had no address.
     bill_to = _customer_bill_to(customer)
-    resolve_line_taxable(db, data.lines, customer)
+    # the Tax exempt switch: as sent, else the job's, else the customer's
+    # (#864); on, no line is taxed
+    exempt = settle_tax_exempt(db, data.tax_exempt, customer, data.job_id)
+    resolve_line_taxable(db, data.lines, customer, exempt)
+    # No rate sent: the company's Default Tax Rate, as the form starts one
+    # (#1129); a rate sent, 0 included, is kept.
+    if data.tax_rate is None:
+        data.tax_rate = default_sales_tax_rate(db)
     # The markups are a construction-mode field: a Business or Nonprofit
     # estimate stores 0 whatever an API caller sent, so its totals, PDF and
     # the pure bid math all agree without a company gate inside the math.
@@ -386,8 +521,9 @@ def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
     elif data.terms is None:
         # a new construction estimate starts with the company's default terms
         data.terms = get_settings(db).get("estimate_terms") or None
-    # Construction lines stay at cost before anything is totalled (#551).
-    _enforce_at_cost(data.lines, is_construction)
+    # Construction lines are priced from their cost (at cost, or plus their
+    # own markup) before anything is totalled (#551, #774).
+    priced_warnings = _enforce_at_cost(data.lines, is_construction)
     # The document totals cover the bought scope and the four markups: lines
     # at cost, the markups under the subtotal, tax on both. A unit-price line
     # is a rate card and an un-accepted alternate is not in the bid, so the
@@ -422,6 +558,7 @@ def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
             notes=data.notes,
             class_id=data.class_id,
             job_id=data.job_id,
+            tax_exempt=exempt,
             gc_pct=data.gc_pct,
             insurance_pct=data.insurance_pct,
             fee_pct=data.fee_pct,
@@ -460,6 +597,7 @@ def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
             cost_code_id=line_data.cost_code_id,
             cost_type=line_cost_type(db, line_data.cost_code_id, line_data.cost_type),
             unit_cost=line_data.unit_cost,
+            markup_pct=line_data.markup_pct,
             trade_package_id=line_data.trade_package_id,
             line_kind=line_data.line_kind,
             unit=line_data.unit,
@@ -476,10 +614,22 @@ def create_estimate(data: EstimateCreate, db: Session = Depends(get_db)):
     )
     if numeric_part.isdigit():
         set_setting(db, "estimate_next_number", str(int(numeric_part) + 1))
+    db.flush()
+    pending_attachments.bind(db, pending, "estimate", estimate.id)
 
     db.commit()
     db.refresh(estimate)
-    return _estimate_response(estimate)
+    resp = _estimate_response(estimate)
+    resp.warnings = priced_warnings
+    note_certificate(
+        db,
+        resp,
+        estimate.customer,
+        estimate.date,
+        estimate.job_id,
+        bool(estimate.tax_exempt),
+    )
+    return resp
 
 
 @router.put("/{estimate_id}", response_model=EstimateResponse)
@@ -489,7 +639,20 @@ def update_estimate(
     estimate = db.query(Estimate).filter(Estimate.id == estimate_id).first()
     if not estimate:
         raise HTTPException(status_code=404, detail="Estimate not found")
+    _refuse_void(estimate, "edited")
+    if data.status == EstimateStatus.VOID:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "use_the_void_route",
+                "message": (
+                    "Void an estimate with Void (POST /api/estimates/{id}/void), "
+                    "which keeps who voided it and why."
+                ),
+            },
+        )
 
+    priced_warnings: list[str] = []
     changes = reject_null_updates(
         Estimate, data.model_dump(exclude_unset=True, exclude={"lines"})
     )
@@ -528,8 +691,22 @@ def update_estimate(
     # must leave the estimate on its customer's jobs (NEW-36); what it
     # leaves alone is not judged.
     refuse_other_customers_jobs_on_edit(db, estimate, changes, data.lines, "estimate")
+    was_exempt = estimate.tax_exempt
+    was_job = estimate.job_id
     for key, val in changes.items():
         setattr(estimate, key, val)
+    # the switch as sent, else as it was; always on for a non-taxable
+    # customer (#864)
+    estimate.tax_exempt = settle_tax_exempt(
+        db,
+        changes.get("tax_exempt"),
+        db.get(Customer, estimate.customer_id),
+        estimate.job_id,
+        current=was_exempt,
+    )
+    # exempt with no copy of its job's certificate yet (or on another job
+    # now), it takes one; a copy already taken stays as it was (#864)
+    refresh_certificate_copy(db, estimate, estimate.job_id != was_job)
 
     # The markups are a construction-mode field: a Business or Nonprofit
     # estimate keeps them at 0 whatever an API caller sent (#551).
@@ -551,9 +728,15 @@ def update_estimate(
         # taxed on the invoice the estimate became (found integrating the
         # 2.17.3 exploratory fixes). The customer is the one the estimate
         # has after this edit.
-        resolve_line_taxable(db, data.lines, db.get(Customer, estimate.customer_id))
-        # construction lines stay at cost before they are stored (#551)
-        _enforce_at_cost(data.lines, is_construction)
+        resolve_line_taxable(
+            db,
+            data.lines,
+            db.get(Customer, estimate.customer_id),
+            estimate.tax_exempt,
+        )
+        # construction lines are priced from their cost before they are
+        # stored (#551, #774)
+        priced_warnings = _enforce_at_cost(data.lines, is_construction)
         # each old line leaves a DELETE event with its amounts (#289)
         audited_bulk_delete(
             db, db.query(EstimateLine).filter(EstimateLine.estimate_id == estimate_id)
@@ -575,6 +758,7 @@ def update_estimate(
                     db, line_data.cost_code_id, line_data.cost_type
                 ),
                 unit_cost=line_data.unit_cost,
+                markup_pct=line_data.markup_pct,
                 # the bid shape rides the edit too (#551): without these a PUT
                 # stored every line as a base/unassigned line and dropped an
                 # accept, while the totals were computed from the sent kinds
@@ -602,7 +786,7 @@ def update_estimate(
         estimate.subtotal = subtotal
         estimate.tax_amount = tax_amount
         estimate.total = total
-    elif any(
+    elif estimate.tax_exempt != was_exempt or any(
         k in changes
         for k in ("tax_rate", "customer_id", "markup_allowances", *_MARKUP_PCTS)
     ):
@@ -611,8 +795,14 @@ def update_estimate(
         # the old tax and total in place), and a non-taxable customer's
         # exemption covers them.
         stored = list(estimate.lines)
-        if "customer_id" in changes:
-            resolve_line_taxable(db, stored, db.get(Customer, estimate.customer_id))
+        if "customer_id" in changes or estimate.tax_exempt and not was_exempt:
+            # switched on (#864): every stored line goes untaxed
+            resolve_line_taxable(
+                db,
+                stored,
+                db.get(Customer, estimate.customer_id),
+                estimate.tax_exempt,
+            )
         subtotal, tax_amount, total = estimate_document_totals(
             stored,
             estimate.tax_rate,
@@ -638,7 +828,17 @@ def update_estimate(
 
     db.commit()
     db.refresh(estimate)
-    return _estimate_response(estimate)
+    resp = _estimate_response(estimate)
+    resp.warnings = priced_warnings
+    note_certificate(
+        db,
+        resp,
+        estimate.customer,
+        estimate.date,
+        estimate.job_id,
+        bool(estimate.tax_exempt),
+    )
+    return resp
 
 
 @router.post("/{estimate_id}/accept", response_model=EstimateResponse)
@@ -673,6 +873,7 @@ def mark_estimate_lost(
     estimate = db.query(Estimate).filter(Estimate.id == estimate_id).first()
     if not estimate:
         raise HTTPException(status_code=404, detail="Estimate not found")
+    _refuse_void(estimate, "marked lost")
     if estimate.status in (EstimateStatus.ACCEPTED, EstimateStatus.CONVERTED):
         raise HTTPException(
             status_code=409,
@@ -687,6 +888,55 @@ def mark_estimate_lost(
         estimate.notes = f"{estimate.notes}\n{line}" if estimate.notes else line
     db.commit()
     db.refresh(estimate)
+    return _estimate_response(estimate)
+
+
+# The most a void reason holds (the column's size).
+VOID_REASON_MAX = 500
+
+
+@router.post("/{estimate_id}/void", response_model=EstimateResponse)
+def void_estimate(
+    estimate_id: int,
+    data: Optional[EstimateVoid] = None,
+    db: Session = Depends(get_db),
+):
+    """Void an estimate made in error (#1128): a duplicate, the wrong
+    customer, a test. The estimate and its number stay, marked void with who
+    voided it, when and the reason given; it leaves the Estimate Closing Rate
+    and every count, and can't be edited, accepted, marked lost, converted
+    or emailed. An estimate posts nothing, so nothing is reversed. Refused
+    (409) when something is built on it: the invoice it became, or the job
+    contract, schedule of values or budget its acceptance made. Voiding a
+    void estimate again changes nothing. There is no un-void, as for every
+    other document."""
+    reason = ((data.reason or "").strip() if data else "") or None
+    if reason and len(reason) > VOID_REASON_MAX:
+        # a sentence, not the validator's text (W-202, as W-191's memo)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"A void reason can be at most {VOID_REASON_MAX} characters; "
+                f"this one has {len(reason)}."
+            ),
+        )
+    estimate = db.query(Estimate).filter(Estimate.id == estimate_id).first()
+    if not estimate:
+        raise HTTPException(status_code=404, detail="Estimate not found")
+    if estimate.status != EstimateStatus.VOID:
+        blocker = _void_blocker(db, estimate)
+        if blocker:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "estimate_in_use", "message": blocker},
+            )
+        estimate.status = EstimateStatus.VOID
+        estimate.voided_at = datetime.now(timezone.utc)
+        # the name the audit log gives this request (get_db stamps it)
+        estimate.voided_by = db.info.get("acting_username") or "operator"
+        estimate.void_reason = reason
+        db.commit()
+        db.refresh(estimate)
     return _estimate_response(estimate)
 
 
@@ -711,7 +961,9 @@ def estimate_pdf(estimate_id: int, db: Session = Depends(get_db)):
 
 @router.get("/{estimate_id}/print-preview")
 def estimate_print_preview(estimate_id: int, db: Session = Depends(get_db)):
-    """Render estimate as HTML page for browser print dialog (window.print())"""
+    """Render estimate as HTML page for browser print dialog (window.print()).
+    It is the owner's PDF, which prints none of the cost side, so it reads the
+    same for every role (#824)."""
     est = db.query(Estimate).filter(Estimate.id == estimate_id).first()
     if not est:
         raise HTTPException(status_code=404, detail="Estimate not found")
@@ -744,20 +996,20 @@ def email_estimate(
     """Email the estimate PDF as an attachment, by the path an invoice uses:
     the same address checks, the same send_email (EmailLog row, always-copy
     settings) and the same 502 when SMTP is not set up."""
-    import html as _html
-
-    from app.routes._roles import is_admin
-    from app.services.email_errors import where_to_see_why
+    from app.routes._roles import reads_mail_server_words
+    from app.services.email_errors import send_failed_detail, sent_answer
     from app.services.email_service import (
         _get_smtp_settings,
         bad_addresses,
         copy_lists,
+        render_estimate_email_parts,
         send_email,
     )
 
     est = db.query(Estimate).filter(Estimate.id == estimate_id).first()
     if not est:
         raise HTTPException(status_code=404, detail="Estimate not found")
+    _refuse_void(est, "emailed")
     recipient = (data.recipient or "").strip() or (
         (est.customer.email or "").strip() if est.customer else ""
     )
@@ -773,7 +1025,8 @@ def email_estimate(
     if rejected:
         raise HTTPException(
             status_code=400,
-            detail="Not an email address: " + ", ".join(rejected[:5]) + ".",
+            # what was typed, shown as it was typed
+            detail=AsWritten("Not an email address: " + ", ".join(rejected[:5]) + "."),
         )
     try:
         copy_lists(_get_smtp_settings(db), data.cc, data.bcc)
@@ -781,15 +1034,10 @@ def email_estimate(
         raise HTTPException(status_code=400, detail=str(e))
 
     company = get_settings(db)
-    name = (company.get("display_name") or company.get("company_name") or "").strip()
-    subject = (data.subject or "").strip() or (
-        f"Estimate #{est.estimate_number}" + (f" from {name}" if name else "")
-    )
-    note = (data.message or "").strip()
-    body = (f"<p>{_html.escape(note)}</p>\n" if note else "") + (
-        f"<p>Please find estimate #{_html.escape(est.estimate_number)} attached.</p>"
-        + (f"<p>{_html.escape(name)}</p>" if name else "")
-    )
+    # The saved `estimate_email` template when there is one, the fixed
+    # sentences when not (#957); a subject typed in the dialog still wins.
+    tpl_subject, body = render_estimate_email_parts(db, est, company, note=data.message)
+    subject = (data.subject or "").strip() or tpl_subject
     sent = send_email(
         db=db,
         to_email=recipient,
@@ -805,12 +1053,14 @@ def email_estimate(
     # send_email() returns False (and logs why) when SMTP is not set up or the
     # send fails; reporting "sent" regardless would be a lie.
     if not sent:
-        admin = is_admin(request)
-        detail = "Email could not be sent. " + (
-            "Check the SMTP settings under Settings → Email (SMTP). " if admin else ""
+        raise HTTPException(
+            status_code=502,
+            detail=send_failed_detail(
+                db, "estimate", est.id, reads_mail_server_words(request)
+            ),
         )
-        raise HTTPException(status_code=502, detail=detail + where_to_see_why(admin))
-    return {"status": "sent"}
+    # with a note when the server refused a copy
+    return sent_answer(db, "estimate", est.id)
 
 
 @router.post("/{estimate_id}/convert", response_model=InvoiceResponse)
@@ -825,6 +1075,7 @@ def convert_to_invoice(
     estimate = db.query(Estimate).filter(Estimate.id == estimate_id).first()
     if not estimate:
         raise HTTPException(status_code=404, detail="Estimate not found")
+    _refuse_void(estimate, "converted")
     if estimate.status == EstimateStatus.CONVERTED:
         raise HTTPException(status_code=400, detail="Estimate already converted")
     # A contract job bills by pay application, with retainage; the whole bid
@@ -850,7 +1101,11 @@ def convert_to_invoice(
     # exploratory W-L10). Its journal posts on that date, so that is the
     # date the closing lock is checked against.
     today = date.today()
-    check_closing_date(db, today)
+    check_closing_date(
+        db,
+        today,
+        document=f"The invoice from estimate {estimate.estimate_number}",
+    )
 
     # A new invoice gets the customer's CURRENT tax treatment, computed —
     # not the estimate's stored tax (see taxed_copy_lines).
@@ -861,7 +1116,11 @@ def convert_to_invoice(
     # The bid's own lines only: unit prices are a rate card and an alternate
     # becomes scope only once accepted, so neither converts (#551).
     kept = [ln for ln in estimate.lines if is_included_line(ln)]
-    copied = taxed_copy_lines(kept, estimate.customer)
+    # the invoice keeps the estimate's Tax exempt switch (#864)
+    exempt = settle_tax_exempt(
+        db, bool(estimate.tax_exempt), estimate.customer, estimate.job_id
+    )
+    copied = taxed_copy_lines(kept, estimate.customer, exempt)
     # The four markups ride the invoice as their own lines under the copied
     # scope, so the invoice foots to the bid (#551): one line per non-zero
     # markup, split into the part on taxable lines and the rest as the
@@ -881,6 +1140,16 @@ def convert_to_invoice(
         ml.rate = ml.amount
     subtotal, tax_amount, total = compute_line_totals(
         list(copied) + markup_lines, estimate.tax_rate
+    )
+    # an accepted deduct alternate is a negative line: past the scope, or a
+    # taxable one past the taxed lines, it is said in a sentence (it was a
+    # 500 at the invoice's posting)
+    refuse_negative_sale(
+        list(copied) + markup_lines,
+        estimate.tax_rate,
+        total,
+        "estimate",
+        deducts=True,
     )
     confirm_zero_total(
         total,
@@ -946,6 +1215,7 @@ def convert_to_invoice(
         balance_due=total,
         class_id=estimate.class_id,
         job_id=header_job_id,
+        tax_exempt=exempt,
         # the estimate's own notes; else what a new invoice starts with (#392)
         notes=estimate.notes
         or default_message_body(db)
@@ -1029,4 +1299,14 @@ def convert_to_invoice(
     if invoice.customer:
         resp.customer_name = invoice.customer.name
     resp.jobs_left_off = left_off
+    # the invoice is a new sale: its answer says what a new invoice's says
+    # about a missing or expired exemption certificate
+    note_certificate(
+        db,
+        resp,
+        invoice.customer,
+        invoice.date,
+        invoice.job_id,
+        bool(invoice.tax_exempt),
+    )
     return resp

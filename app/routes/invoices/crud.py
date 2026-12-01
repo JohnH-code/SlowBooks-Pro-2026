@@ -5,19 +5,27 @@ from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.exc import IntegrityError
 
+from app.services.settings_service import default_sales_tax_rate
 from app.database import get_db
 from app.routes._helpers import clamp_pagination, reject_null_updates
 from app.models.invoices import Invoice, InvoiceLine, InvoiceStatus
 from app.models.items import Item
 from app.models.contacts import Customer
 from app.services.sub_customers import INVOICE_ADDRESS_FIELDS, invoice_addresses
+from app.services.tax_exemption import (
+    note_certificate,
+    refresh_certificate_copy,
+    settle_tax_exempt,
+)
 from app.schemas.invoices import InvoiceCreate, InvoiceUpdate, InvoiceResponse
 from app.services.accounting import (
     _q,
 )
+from app.services.invoice_po_links import linked_purchase_orders
 from app.services.numbering import next_invoice_number
 from app.services.pay_applications import (
     invoice_is_release_only,
+    invoice_retainage_lines,
     pay_application_number,
 )
 from app.services.payment_terms import (
@@ -27,6 +35,7 @@ from app.services.payment_terms import (
     retie,
 )
 from app.services.closing_date import check_closing_date
+from app.services import pending_attachments
 
 from app.routes.invoices._router import router
 from app.services.contact_balances import home_amount
@@ -44,6 +53,7 @@ from app.routes.invoices.helpers import (
     kept_tax,
     refuse_moving_money,
     refuse_negative_lines,
+    refuse_negative_sale,
     _reverse_and_delete_journal,
     warn_or_refuse_oversell,
 )
@@ -52,6 +62,7 @@ from app.services.jobs_service import (
     refuse_other_customers_jobs,
     refuse_other_customers_jobs_on_edit,
 )
+from app.services.job_costing import refuse_unknown_line_costs
 from app.services.terminology import document_reference, terms_from_db
 from app.services.audit import audited_bulk_delete
 
@@ -112,7 +123,8 @@ def list_invoices(
         .all()
     )
     results = []
-    terms_reader = DocumentTerms(db, "invoice")
+    # the discounts taken, one query for the page (not one a row)
+    terms_reader = DocumentTerms(db, "invoice").prefetch(invoices)
     for inv in invoices:
         resp = InvoiceResponse.model_validate(inv)
         terms_reader.fill(resp, inv)
@@ -135,6 +147,8 @@ def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
         resp.customer_name = invoice_customer_name(inv)
     resp.pay_application_number = pay_application_number(db, inv)
     resp.release_only = invoice_is_release_only(inv)
+    resp.retainage_lines = invoice_retainage_lines(inv, resp.pay_application_number)
+    resp.linked_purchase_orders = linked_purchase_orders(db, inv.id)
     fill_last_emailed(db, [resp])
     return resp
 
@@ -153,8 +167,20 @@ def _check_fair_value(fair_value_amount, total) -> None:
 
 @router.post("", response_model=InvoiceResponse, status_code=201)
 def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
+    return post_invoice(data, db)
+
+
+def post_invoice(data: InvoiceCreate, db: Session, *, number: str | None = None):
+    """The one path an invoice is made by: the New Invoice form, the API,
+    sales receipts, billed tickets and the CSV invoice import (#882), which
+    gives `number`, the number the invoice already had in the program it
+    came from. Without it the next number in the company's series is
+    assigned."""
     words = terms_from_db(db)
     check_closing_date(db, data.date)
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached with the invoice below
+    pending = pending_attachments.take(db, data.pending_attachments)
     customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -169,8 +195,19 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
     due_date = data.due_date or _due_date_from_terms(db, data.date, data.terms)
     refuse_due_before_date(data.date, due_date)
     refuse_negative_lines(db, data.lines)
-    resolve_line_taxable(db, data.lines, customer)
+    refuse_unknown_line_costs(db, data.lines)
+    # the Tax exempt switch: as sent, else the job's, else the customer's
+    # (#864); on, no line is taxed
+    exempt = settle_tax_exempt(db, data.tax_exempt, customer, data.job_id)
+    resolve_line_taxable(db, data.lines, customer, exempt)
+    # No rate sent: the company's Default Tax Rate, as the form starts one
+    # (#1129); a rate sent, 0 included, is kept.
+    if data.tax_rate is None:
+        data.tax_rate = default_sales_tax_rate(db)
     subtotal, tax_amount, total = _compute_totals(data.lines, data.tax_rate)
+    # discounts past the lines, or a taxable one past the taxed lines: said
+    # in a sentence before the $0.00 question, never a 500 at the posting
+    refuse_negative_sale(data.lines, data.tax_rate, total, noun)
     confirm_zero_total(total, data.allow_zero_total, noun)
     _check_fair_value(data.fair_value_amount, total)
 
@@ -207,8 +244,8 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
     # or refused here when Settings says so. Nothing is written yet.
     stock_warnings = warn_or_refuse_oversell(db, data.lines)
 
-    for _ in range(10):
-        invoice_number = next_invoice_number(db)
+    for _ in range(1 if number else 10):
+        invoice_number = number or next_invoice_number(db)
         invoice = Invoice(
             invoice_number=invoice_number,
             currency=doc_currency,
@@ -228,6 +265,7 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
             notes=data.notes,
             class_id=data.class_id,
             job_id=data.job_id,
+            tax_exempt=exempt,
             is_pledge=data.is_pledge,
             fair_value_amount=data.fair_value_amount,
             fair_value_description=data.fair_value_description,
@@ -241,6 +279,15 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
         except IntegrityError as e:
             if "invoice_number" not in str(e.orig).lower():
                 raise
+            if number:
+                # a number given is that invoice's own; another one is
+                # never put in its place
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{document_reference(face, number)} is already in "
+                    "the books.",
+                ) from e
             last_err = e
             db.rollback()
             invoice = None
@@ -263,6 +310,7 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
             job_id=line_data.job_id,
             class_id=line_data.class_id,
             cost_code_id=line_data.cost_code_id,
+            cost_type=line_data.cost_type,
             is_taxable=(
                 line_data.is_taxable if line_data.is_taxable is not None else True
             ),
@@ -295,6 +343,8 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
                 memo=document_reference(face, invoice_number),
                 txn_date=data.date,
             )
+    db.flush()
+    pending_attachments.bind(db, pending, "invoice", invoice.id)
 
     db.commit()
     db.refresh(invoice)
@@ -302,6 +352,9 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
     DocumentTerms(db, "invoice").fill(resp, invoice)
     resp.customer_name = cust_name
     resp.warnings = stock_warnings
+    note_certificate(
+        db, resp, customer, invoice.date, invoice.job_id, bool(invoice.tax_exempt)
+    )
     return resp
 
 
@@ -450,6 +503,16 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
             db, currency, rate
         )
 
+    # The switch the edit leaves (#864): as sent, else as it was; on for a
+    # non-taxable customer, the one the invoice has after the edit.
+    exempt_after = settle_tax_exempt(
+        db,
+        update_data.get("tax_exempt"),
+        db.get(Customer, update_data.get("customer_id", invoice.customer_id)),
+        update_data.get("job_id", invoice.job_id),
+        current=invoice.tax_exempt,
+    )
+    update_data["tax_exempt"] = exempt_after
     repost_fields = {
         "tax_rate",
         "currency",
@@ -457,6 +520,7 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
         "class_id",
         "job_id",
         "customer_id",
+        "tax_exempt",
     }
     needs_recompute = data.lines is not None or any(
         key in update_data and update_data[key] != getattr(invoice, key)
@@ -466,10 +530,11 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
         # Validate the proposed total before changing headers, lines or journals.
         if data.lines is not None:
             refuse_negative_lines(db, data.lines, invoice)
+            refuse_unknown_line_costs(db, data.lines)
             customer = db.get(
                 Customer, update_data.get("customer_id", invoice.customer_id)
             )
-            resolve_line_taxable(db, data.lines, customer)
+            resolve_line_taxable(db, data.lines, customer, exempt_after)
             effective_lines = data.lines
         else:
             effective_lines = list(invoice.lines)
@@ -479,13 +544,28 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                 # customer's exemption covers the stored lines too, as it
                 # does on create (found integrating the 2.17.3 fixes).
                 resolve_line_taxable(
-                    db, effective_lines, db.get(Customer, new_customer_id)
+                    db,
+                    effective_lines,
+                    db.get(Customer, new_customer_id),
+                    exempt_after,
                 )
+            elif exempt_after and not invoice.tax_exempt:
+                # switched on without resending the lines (#864)
+                resolve_line_taxable(db, effective_lines, None, True)
         tax_rate = data.tax_rate if data.tax_rate is not None else invoice.tax_rate
         subtotal, tax_amount, total = _compute_totals(effective_lines, tax_rate)
         kept = kept_tax(invoice, tax_rate, effective_lines)
         if kept is not None:
             tax_amount, total = kept, _q(subtotal + kept)
+        # before the $0.00 question and the amount-paid check, so an edit
+        # to a negative total is told what is wrong (an unpaid invoice was
+        # told it was "less than the amount already paid")
+        refuse_negative_sale(
+            effective_lines,
+            tax_rate if kept is None else 0,
+            total,
+            document_label(invoice, words).lower(),
+        )
         confirm_zero_total(
             total, data.allow_zero_total, document_label(invoice, words).lower()
         )
@@ -564,6 +644,7 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                 posting.date = data.date
 
     previous_customer_id = invoice.customer_id
+    previous_job_id = invoice.job_id
     terms_before = invoice.terms
     # An explicit pick of a list entry is set through picked_term_id below,
     # not straight onto the column, so a bad one is refused (#664).
@@ -580,6 +661,9 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
     # so a legacy invoice can finally follow a term added since (#664).
     if pick is not None:
         invoice.payment_term_id = picked_term_id(db, invoice.terms, pick)
+    # Exempt with no copy of its job's certificate yet (or on another job
+    # now), it takes one; a copy already taken stays as it was (#864).
+    refresh_certificate_copy(db, invoice, invoice.job_id != previous_job_id)
     # Terms changed (or a pick) and no due date sent: recompute it from the
     # new rule, as bills.py does (#664). A recomputed date before the
     # invoice date (Net -5) is refused, as on create.
@@ -642,6 +726,7 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                         class_id=line_data.class_id,
                         job_id=line_data.job_id,
                         cost_code_id=line_data.cost_code_id,
+                        cost_type=line_data.cost_type,
                         is_taxable=(
                             line_data.is_taxable
                             if line_data.is_taxable is not None
@@ -744,5 +829,13 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
     if invoice.customer:
         resp.customer_name = invoice_customer_name(invoice)
     resp.warnings = stock_warnings
+    note_certificate(
+        db,
+        resp,
+        invoice.customer,
+        invoice.date,
+        invoice.job_id,
+        bool(invoice.tax_exempt),
+    )
     fill_last_emailed(db, [resp])
     return resp

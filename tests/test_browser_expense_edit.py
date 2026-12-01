@@ -192,8 +192,15 @@ def test_a_vendor_credits_edit_keeps_its_lines_accounts_outside_the_list(
         page.close()
 
 
-def _row(page, payee):
-    return page.locator(f"#page-content tbody tr:has-text('{payee}')").first
+def _row(page, expense_id):
+    """The Expenses list's row for that expense, once the list has drawn it:
+    every row, void or not, has its View button, named by the expense."""
+    row = page.locator(
+        "#page-content tbody tr:has("
+        f"button[onclick='ExpensesPage.showDetail({int(expense_id)})'])"
+    )
+    row.wait_for(state="attached", timeout=5000)
+    return row
 
 
 def _buttons(locator):
@@ -249,7 +256,7 @@ def test_edit_keeps_every_saved_lines_account_in_the_picker(
         page.close()
 
 
-def test_a_new_expenses_picker_lists_only_active_expense_and_cogs_accounts(
+def test_a_new_expenses_picker_lists_only_active_purchase_accounts(
     browser, company, client, mortgage
 ):
     a = mortgage["a"]
@@ -271,14 +278,32 @@ def test_a_new_expenses_picker_lists_only_active_expense_and_cogs_accounts(
             )
         )
         accounts = client.get("/api/accounts").json()
+
+        def balance_sheet(x):
+            # what #766 added under Other accounts: an asset, liability or
+            # equity account that is not a bank or card account, a control
+            # asset (A/R, Undeposited Funds, Inventory) or A/P
+            return (
+                x["account_type"] in ("asset", "liability", "equity")
+                and not x.get("bank_kind")
+                and not (x["account_type"] == "asset" and x.get("is_control"))
+                and x.get("detail_type")
+                not in ("accounts_receivable", "accounts_payable")
+            )
+
         expected = {
             str(x["id"])
             for x in accounts
-            if x["account_type"] in ("expense", "cogs") and x["is_active"]
+            if x["is_active"]
+            and (x["account_type"] in ("expense", "cogs") or balance_sheet(x))
         }
         assert offered == expected
-        for n in ("2400", "1010", "6950"):
+        # the edited expense's inactive late-fee account and its bank do not
+        # carry over; the loan (2400) is offered to every new expense since
+        # #766, as a balance-sheet account a payment can split onto
+        for n in ("1010", "6950"):
             assert str(a[n]) not in offered
+        assert str(a["2400"]) in offered
         assert str(a["6300"]) in offered
     finally:
         page.close()
@@ -290,9 +315,9 @@ def test_the_list_offers_edit_beside_view_and_void_and_not_on_a_void_expense(
     page, handled = _open(browser, company)
     try:
         _visit(page, handled, "#/expenses")
-        assert _buttons(_row(page, "Harbor Mortgage")) == ["View", "Edit", "Void"]
-        assert _buttons(_row(page, "Twice Entered Co.")) == ["View"]
-        edit = _row(page, "Harbor Mortgage").locator("button:has-text('Edit')")
+        assert _buttons(_row(page, mortgage["id"])) == ["View", "Edit", "Void"]
+        assert _buttons(_row(page, voided)) == ["View"]
+        edit = _row(page, mortgage["id"]).locator("button:has-text('Edit')")
         assert edit.get_attribute("data-write") is not None
         assert edit.get_attribute("data-destructive") is None
 

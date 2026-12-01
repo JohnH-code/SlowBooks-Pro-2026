@@ -42,8 +42,12 @@ from app.services.closing_date import check_closing_date
 from app.services.jobs_service import refuse_other_customers_jobs
 from app.services.sub_customers import refuse_unless_pays_for
 from app.services.numbering import next_credit_memo_number
-from app.services.settings_service import get_all_settings as get_settings
+from app.services.settings_service import (
+    default_sales_tax_rate,
+    get_all_settings as get_settings,
+)
 from app.services.request_utils import content_disposition
+from app.services.tax_exemption import note_certificate
 
 router = APIRouter(prefix="/api/credit-memos", tags=["credit_memos"])
 
@@ -137,12 +141,18 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Customer not found")
     # The job, on the header or a line, is this customer's (NEW-36).
     refuse_other_customers_jobs(db, customer.id, data.job_id, data.lines, "credit memo")
+    # a line's cost code and type are on the chart (#1055)
+    from app.services.job_costing import refuse_unknown_line_costs
+
+    refuse_unknown_line_costs(db, data.lines)
 
     # A memo that credits an invoice takes that invoice's tax rate unless
     # it states its own: the tax goes back the way it was charged. It
     # defaulted to 0%, so returned taxable goods were credited without
     # their tax unless the user remembered (2.17.3 exploratory W-L14, F14).
     tax_rate = data.tax_rate
+    # a credit on an exempt invoice gives back no tax: it charged none (#864)
+    exempt = False
     if data.original_invoice_id is not None:
         original = db.get(Invoice, data.original_invoice_id)
         if original is None:
@@ -152,12 +162,15 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
         refuse_unless_pays_for(db, data.customer_id, original, "credit memo")
         if tax_rate is None:
             tax_rate = original.tax_rate
+        exempt = bool(original.tax_exempt)
     if tax_rate is None:
-        tax_rate = 0
+        # no invoice named and no rate sent: the company's Default Tax Rate,
+        # as the Credit Memo form starts (#1129); it was 0
+        tax_rate = default_sales_tax_rate(db)
 
     # Tax follows the lines the way an invoice's does: an item's own flag,
-    # and nothing at all for a non-taxable customer.
-    resolve_line_taxable(db, data.lines, customer)
+    # and nothing at all for a non-taxable customer or an exempt invoice.
+    resolve_line_taxable(db, data.lines, customer, exempt)
     subtotal, tax_amount, total = compute_line_totals(data.lines, tax_rate)
     # lines that fit can still come past the column once tax is added
     refuse_total_past_column(subtotal, tax_amount, total)
@@ -219,6 +232,8 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
                 amount=amt,
                 class_id=line_data.class_id,
                 job_id=line_data.job_id,
+                cost_code_id=line_data.cost_code_id,
+                cost_type=line_data.cost_type,
                 line_order=i,
             )
         )
@@ -240,6 +255,10 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
                         # and A/R lines below do
                         "class_id": line_data.class_id,
                         "job_id": line_data.job_id,
+                        # the cost code and type whose revenue it takes back
+                        # (#1055); the account is the item's
+                        "cost_code_id": line_data.cost_code_id,
+                        "cost_type": line_data.cost_type,
                     }
                 )
 
@@ -290,6 +309,7 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
     db.refresh(cm)
     resp = CreditMemoResponse.model_validate(cm)
     resp.customer_name = customer.name
+    note_certificate(db, resp, customer, cm.date, cm.job_id, exempt)
     return resp
 
 
@@ -316,6 +336,17 @@ def apply_credit(
     )
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    # A voided invoice owes nothing, so the balance check below refused it
+    # as "Amount exceeds invoice balance"; say what it is, as vendor
+    # credits do for a voided bill.
+    if invoice.status == InvoiceStatus.VOID:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invoice {invoice.invoice_number} is voided, so no credit "
+                "can be applied to it."
+            ),
+        )
     # A credit belongs to one customer: it pays down that customer's invoices
     # only (the payment-side rule, #189), and those of a sub-customer billed
     # with it (#638), as a payment does.
@@ -410,7 +441,7 @@ def void_credit_memo_unchecked(db: Session, cm: CreditMemo) -> None:
     from app.services.accounting import all_lines, reversing_lines
     from app.services.inventory_hooks import reverse_return_for_credit_memo
 
-    check_closing_date(db, cm.date)
+    check_closing_date(db, cm.date, document=f"Credit memo {cm.memo_number}")
 
     for app_row in list(cm.applications):
         invoice = (

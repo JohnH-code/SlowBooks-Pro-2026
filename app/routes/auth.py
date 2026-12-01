@@ -1,11 +1,12 @@
 # ============================================================================
-# Slowbooks Pro 2026 — Auth routes
+# SlowBooks Pro 2026 — Auth routes
 #
 #   GET  /api/auth/status  → {setup_needed, authenticated, multi_user, desktop, user?}
 #   POST /api/auth/setup   → first-time password set (409 if already set)
 #   POST /api/auth/login   → password (+ username once 2+ users exist)
 #   POST /api/auth/logout  → clear session
 #   POST /api/auth/company → work in another company this server serves (#358)
+#   GET  /api/auth/company-logo → a company's own logo, when it opted in
 #
 # These routes are deliberately NOT protected by require_auth — they're
 # how you become authenticated in the first place.
@@ -16,10 +17,12 @@ import ipaddress
 import logging
 from datetime import date
 import os
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import Field
+from app.services.terminology import said
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 
@@ -27,11 +30,12 @@ from app.database import get_db, use_company
 from app.models.auth import LoginAttempt
 from app.services import served_companies
 from app.services.auth import (
+    IDLE_EXPIRED_MESSAGE,
     SESSION_USER_ID_KEY,
+    SESSION_ENDED_MESSAGE,
     SESSION_VERSION_KEY,
     authenticate,
     bump_session_version,
-    check_session_user,
     ensure_admin_user,
     is_multi_user,
     password_is_set,
@@ -41,6 +45,7 @@ from app.services.auth import (
     clear_keeping_others,
     leave_company,
     resume_this_company,
+    sign_in_refusal,
     signed_in_before_this_start,
     signed_in_to_another_company,
 )
@@ -190,6 +195,15 @@ def auth_status(request: Request):
     import app.database as db_module
 
     try:
+        if _a_program(request):
+            # a program is told only of the company its own token opens,
+            # and refused by the gate's own check, with the gate's answer
+            # (its header tells the program its token was turned away)
+            from app.main import api_token_refusal
+
+            _principal, refused = api_token_refusal(request)
+            if refused is not None:
+                return refused
         db = db_module.SessionLocal()
     except served_companies.CompanyUnavailable as exc:
         return _status_while_company_unavailable(
@@ -199,6 +213,81 @@ def auth_status(request: Request):
         return _auth_status(request, db)
     finally:
         db.close()
+
+
+def _sign_in_logo_url(db: Session) -> str:
+    """The address the sign-in screen shows this company's logo from, or ""
+    (not opted in, no logo). On a server serving several companies it names
+    the company, as its sign-in screen does, so two companies' logos are
+    never one address."""
+    from app.services import company_logo
+
+    row = company_logo.shown_logo(db)
+    if row is None:
+        return ""
+    filename = served_companies.current_file() if served_companies.enabled() else None
+    return company_logo.public_url(row, filename)
+
+
+# The company's own logo before a sign-in (2.32.0): the image and nothing
+# else, for a company that turned "Show the company logo in SlowBooks Pro"
+# on, the way the employee portal serves its logo (routes/portal.py): the
+# stored, checked type, the sandbox policy (file_store.SERVED_FILE_CSP),
+# nosniff from the app's own headers, no referrer and no cache. Every other
+# case (not opted in, no logo, a company not served, one whose file is not
+# open now, locked or missing) is the same 404, word for word.
+_COMPANY_LOGO_HEADERS = {
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store, max-age=0",
+}
+NO_COMPANY_LOGO = "No logo is set."
+
+
+def _no_company_logo():
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=404,
+        content={"detail": NO_COMPANY_LOGO},
+        headers=_COMPANY_LOGO_HEADERS,
+    )
+
+
+@router.get("/company-logo")
+@limiter.limit("60/minute")
+def company_logo_image(request: Request, file: Optional[str] = None):
+    """The logo of the company this sign-in screen is for, or of ``file``:
+    a company this server serves, by the name its sign-in screen lists. No
+    other company detail, no id or path from the request: the image is the
+    one the company's own settings name. A company file the server has not
+    opened is never opened for it, so a locked one shows none."""
+    import app.database as db_module
+    from app.services import company_logo, file_store
+
+    if file is not None:
+        if not served_companies.enabled() or not served_companies.is_served(file):
+            return _no_company_logo()
+        target = file
+    else:
+        target = db_module.served_company()
+    if not db_module.company_engine_is_open(target):
+        return _no_company_logo()
+    response = None
+    try:
+        with use_company(target):
+            db = db_module.SessionLocal()
+            try:
+                row = company_logo.shown_logo(db)
+                if row is not None:
+                    response = file_store.logo_response(db, row)
+            finally:
+                db.close()
+    except Exception:  # locked, gone, its bytes unreadable: no logo
+        response = None
+    if response is None:
+        return _no_company_logo()
+    response.headers.update(_COMPANY_LOGO_HEADERS)
+    return response
 
 
 def _status_while_company_unavailable(request: Request, sentence: str) -> dict:
@@ -212,9 +301,19 @@ def _status_while_company_unavailable(request: Request, sentence: str) -> dict:
         "desktop": _desktop_window(request),
         "company_unavailable": sentence,
         "companies": [
-            {**c, "opens": False} for c in served_companies.names_for_sign_in()
+            {**c, "opens": False}
+            for c in served_companies.names_for_sign_in()
+            if not _a_program(request) or c["current"]
         ],
     }
+
+
+def _a_program(request: Request) -> bool:
+    """A request that carries an API token and no sign-in: a program's,
+    told of its own company alone."""
+    return request.session.get("authenticated") is not True and (
+        request.headers.get("authorization") or ""
+    ).lower().startswith("bearer ")
 
 
 def _auth_status(request: Request, db: Session) -> dict:
@@ -230,6 +329,13 @@ def _auth_status(request: Request, db: Session) -> dict:
         # be told it is signed in while every request answers 401.
         clear_keeping_others(request.session)
         authenticated = False
+    if authenticated and sign_in_refusal(request.session) is not None:
+        # a sign-in that has ended (its user deactivated, demoted, past its
+        # end date, or its password changed or reset since) is told it is
+        # signed out, as the gate tells it on every other page, rather than
+        # signed in with a name and a role the cookie alone carried
+        _sign_out_ended(request.session)
+        authenticated = False
     setup_needed = not password_is_set(db)
     out = {
         "setup_needed": setup_needed,
@@ -237,7 +343,10 @@ def _auth_status(request: Request, db: Session) -> dict:
         # Login UI shows a username field only when this is true.
         "multi_user": is_multi_user(db),
     }
-    if out["multi_user"] and not authenticated:
+    # A program's request (it carries an API token, not a sign-in) is told
+    # of its own company alone: no usernames, and no other company's name.
+    program = not authenticated and _a_program(request)
+    if out["multi_user"] and not authenticated and not program:
         # The names, so the sign-in screen can offer a list instead of a
         # blank field — the way a desktop bookkeeping package does. Names
         # only, never roles; and only on a multi-user install, where the
@@ -253,12 +362,19 @@ def _auth_status(request: Request, db: Session) -> dict:
             .all()
         ]
     # Whose books these are. The sign-in screen names them (with several
-    # companies on one machine, "Unlock Slowbooks" did not say whose
+    # companies on one machine, "Unlock SlowBooks" did not say whose
     # password it wanted — explore 2.17.3, macbase1 F2), and first-run setup
     # prefills the name, so setup neither re-asks for the name typed in the
     # New Company dialog (F3) nor silently renames a file that already holds
     # a company's books (2.9.0 gate).
     out["company_name"] = _company_name(db)
+    # Its own logo (2.32.0), when it turned "Show the company logo in
+    # SlowBooks Pro" on: the address only, and only then, so a company that
+    # has not opted in reads as one with no logo.
+    if not program:
+        logo_url = _sign_in_logo_url(db)
+        if logo_url:
+            out["company_logo_url"] = logo_url
     # an accountant's copy says so on every page (#346)
     from app.services.accountants_copy import mode_of
 
@@ -275,6 +391,7 @@ def _auth_status(request: Request, db: Session) -> dict:
         out["companies"] = [
             {**c, "opens": authenticated and c["file"] in opens}
             for c in served_companies.names_for_sign_in()
+            if not program or c["current"]
         ]
     if setup_needed:
         from app.models.transactions import Transaction
@@ -606,7 +723,16 @@ def set_own_password(
     from app.models.users import User
     from app.services.auth import MIN_PASSWORD_LEN, hash_password, verify_password
 
-    user_id = request.session.get("user_id")
+    # /api/auth/ is outside the gate that re-checks a session against its
+    # user row, so this route re-checks it before it trusts the cookie (its
+    # one-time-password flag above all, which waives the current password).
+    # A sign-in that has ended is signed out and nothing is changed.
+    refusal = sign_in_refusal(request.session)
+    if refusal is not None:
+        _sign_out_ended(request.session)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=refusal)
+    signed_in = request.session.get("authenticated") is True
+    user_id = request.session.get("user_id") if signed_in else None
     user = db.get(User, user_id) if user_id else None
     if user is None:
         raise HTTPException(
@@ -627,6 +753,16 @@ def set_own_password(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="The current password is not right.",
             )
+    # The re-check above read the row on a connection of its own: claim the
+    # version it found here, in this transaction, so that of two sign-ins
+    # setting a password at the same moment only one goes through and the
+    # other is ended, as it would be one after the other.
+    if not _claim_session_version(db, user, request.session.get(SESSION_VERSION_KEY)):
+        db.rollback()
+        _sign_out_ended(request.session)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_ENDED_MESSAGE
+        )
     user.password_hash = hash_password(payload.new_password)
     user.must_change_password = False
     # revocable sessions: a changed password ends this user's OTHER
@@ -638,8 +774,45 @@ def set_own_password(
     db.commit()
     request.session["must_change_password"] = False
     request.session["session_version"] = user.session_version
+    # setting a password is activity, as any gated request is
+    request.session["last_activity"] = int(time.time())
     _keep_keyring_current(user, payload.new_password, force=True)
     return {"status": "ok"}
+
+
+def _claim_session_version(db: Session, user, seen) -> bool:
+    """Raise this user row's session version in the caller's transaction,
+    only if it is still the one the session holds (the row's, when the
+    session holds none). False when it has moved on since: the session has
+    ended. The row stays locked until the caller commits or rolls back, and
+    the loaded object keeps the version it was read with, so the caller's
+    own bump writes the same value."""
+    from sqlalchemy import update
+
+    from app.models.users import User
+
+    if seen is None:
+        seen = user.session_version
+    elif seen != user.session_version:
+        return False
+    version = User.session_version
+    claimed = db.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            version.is_(None) if seen is None else version == seen,
+        )
+        .values(session_version=(seen or 0) + 1)
+        .execution_options(synchronize_session=False)
+    )
+    return claimed.rowcount == 1
+
+
+def _working_in_another_company() -> str | None:
+    """The company file this request works in when it is not the one the
+    server was started for, else None."""
+    here = served_companies.current_file()
+    return None if here == served_companies.started_file() else here
 
 
 @router.post("/setup")
@@ -656,7 +829,9 @@ def setup(
             status_code=status.HTTP_409_CONFLICT,
             detail="Password already set — use /login",
         )
-    chosen = served_companies.chosen_file(request.session)
+    # The company this request works in: the cookie's choice, or the one a
+    # request with no sign-in names in its company header.
+    chosen = _working_in_another_company()
     if chosen is not None and request.session.get(SET_UP_KEY) != chosen:
         # Another company on this server with no password yet (#358): made
         # under Companies, and set up by the administrator who opens it from
@@ -678,10 +853,11 @@ def setup(
         if other:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Another company file ({other}) is already named "
-                    f"'{payload.company_name.strip()}'. Choose a name that "
-                    "tells the two apart."
+                detail=said(
+                    "Another company file ({}) is already named '{}'. Choose "
+                    "a name that tells the two apart.",
+                    other,
+                    payload.company_name.strip(),
                 ),
             )
 
@@ -922,7 +1098,7 @@ def login(
         )
     _record_login_attempt(db, request, success=True)
     # Same rotation rationale as /setup.
-    company = served_companies.chosen_file(request.session)
+    company = _working_in_another_company()
     clear_keeping_others(request.session)
     request.session["authenticated"] = True
     remember_this_start(request.session)
@@ -1016,15 +1192,43 @@ def logout(request: Request):
     """Clear the session cookie. On a server serving several companies the
     sign-in screen stays in the company signed out of (#358). Sign out bumps
     the user's session version too, so a copy of the cookie taken before it
-    does not keep working; a sign-out still succeeds when the books cannot
-    be reached, or the session names no user row (a desktop or legacy
-    session)."""
+    does not keep working; a sign-in that has already ended signs only
+    itself out. A sign-out still succeeds when the books cannot be reached,
+    or the session names no user row (a desktop or legacy session)."""
     company = request.session.get(served_companies.SESSION_FILE_KEY)
-    _end_sessions_of(request.session.get(SESSION_USER_ID_KEY))
+    if _still_good(request.session):
+        # only a sign-in that is still good ends the others: a copy that was
+        # ended already signs itself out and leaves the current ones alone
+        _end_sessions_of(request.session.get(SESSION_USER_ID_KEY))
     request.session.clear()
     if company and served_companies.enabled():
         request.session[served_companies.SESSION_FILE_KEY] = company
     return {"status": "ok"}
+
+
+def _still_good(session) -> bool:
+    """A signed-in session that is still this person's sign-in: one the gate
+    would let through, or one only idle past the limit (its version still
+    matches, so a copy of it kept active elsewhere must end too). Never
+    fatal: when it cannot be checked (the books cannot be reached) it is
+    not."""
+    if session.get("authenticated") is not True:
+        return False
+    try:
+        refusal = sign_in_refusal(session)
+    except Exception:
+        logger.warning("could not check a sign-in at sign-out")
+        return False
+    return refusal is None or refusal == IDLE_EXPIRED_MESSAGE
+
+
+def _sign_out_ended(session) -> None:
+    """Sign out a session that has ended, keeping the company a server
+    serving several shows its sign-in screen for (#358)."""
+    here = session.get(served_companies.SESSION_FILE_KEY)
+    session.clear()
+    if here and served_companies.enabled():
+        session[served_companies.SESSION_FILE_KEY] = here
 
 
 def _end_sessions_of(user_id) -> None:
@@ -1085,26 +1289,18 @@ def choose_company(request: Request, payload: CompanyChoice):
         )
     session = request.session
     # Revocable sessions: /api/auth/ is outside the gate that re-checks a
-    # session against its user row, so it is re-checked here, against the
-    # company the session is in, before the cookie's role opens anything. A
-    # session ended since (deactivated, demoted, password reset, sign-in
-    # ended) is signed out, as at Sign out, and goes on as not signed in:
-    # the target asks for its own password. The role is the row's. A session
-    # whose own company cannot be opened now (its file missing or locked)
-    # cannot be verified, and counts as signed out the same way: the switch
-    # is how the sign-in screen offers the companies that do open.
-    try:
-        state, db_role, db_version = check_session_user(session)
-    except served_companies.CompanyUnavailable:
-        state, db_role, db_version = "revoked", None, None
-    if state == "revoked":
-        here = session.get(served_companies.SESSION_FILE_KEY)
-        session.clear()
-        if here:
-            session[served_companies.SESSION_FILE_KEY] = here
-    elif state == "ok":
-        session["role"] = db_role
-        session[SESSION_VERSION_KEY] = db_version
+    # session, so it is re-checked here with the gate's own checks, against
+    # the company the session is in, before the cookie's role opens anything.
+    # A session ended since (deactivated, demoted, password reset, sign-in
+    # ended, idle too long, signed in to another company, from before a
+    # restart that asks for the password) is signed out, as at Sign out, and
+    # goes on as not signed in: the target asks for its own password. The
+    # role is the row's. A session whose own company cannot be opened now
+    # (its file missing or locked) cannot be verified, and counts as signed
+    # out the same way: the switch is how the sign-in screen offers the
+    # companies that do open.
+    if sign_in_refusal(session) is not None:
+        _sign_out_ended(session)
     username = session.get("username") or ""
     opens = session.get(served_companies.SESSION_OPENS_KEY) or []
     fingerprints = session.get(served_companies.SESSION_OPENS_FP_KEY) or {}

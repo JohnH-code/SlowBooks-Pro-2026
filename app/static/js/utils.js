@@ -66,7 +66,7 @@ function sourceWord(type, kind) {
         job_cost: () => `${T('Job')} cost`, payroll: 'Pay run', pto: 'Time off accrual',
         in_kind_gift: 'In-kind gift', restriction_release: 'Release from restriction',
         functional_allocation: 'Functional allocation', late_fee: 'Late fee',
-        adjustment: 'Inventory adjustment', sales_tax_payment: 'Sales tax payment',
+        adjustment: 'Inventory adjustment', inventory_adjustment: 'Inventory adjustment', sales_tax_payment: 'Sales tax payment',
         iif_import: 'IIF import', depreciation: 'Depreciation',
         asset_acquisition: 'Asset acquisition', asset_disposal: 'Asset disposal',
         qbo_ledger: 'QuickBooks import', qbo_journal: 'QuickBooks journal', qbo_cogs: 'QuickBooks cost of goods',
@@ -1227,13 +1227,30 @@ function openModal(title, html, opts) {
     // says its title (macOS gate NEW-32: the journal entry, job cost and
     // deposit views opened on Void).
     // A form's own skip link (skipLinkHtml) is the first stop for Tab and
-    // a screen reader, not where a dialog opens: the first field is.
+    // a screen reader, not where a dialog opens: the first field is. Nor a
+    // field's tortoise (hint(), [data-hint], #977): it opens on the field's
+    // help, not on the help's button; it stays in the Tab order. Nor the
+    // Activity panel's toggle (ActivityPanel, data-activity-toggle): a
+    // history under the record, not where the record starts; a view whose
+    // next control is Void opens on the dialog itself (NEW-32), and the
+    // toggle stays in the Tab order.
     setTimeout(() => {
-        const stops = _tabStops($('#modal-body'), null);
-        const first = stops.find(el => !el.matches('.skip-link')) || stops[0];
-        const target = first && !first.matches('[data-destructive]') ? first : modal;
+        const target = _modalLanding();
         focusFor(target, _byKeyboard());
     }, 0);
+}
+
+// Where an open dialog's focus belongs (openModal, above): its first
+// control, passing over a skip link, a tortoise and the Activity toggle,
+// or the dialog itself when that control undoes something. Also used when
+// the control focus landed on is disabled after the dialog opened
+// (ScanHelper.wire).
+function _modalLanding() {
+    const modal = $('#modal');
+    const stops = _tabStops($('#modal-body'), null);
+    const first = stops.find(el => !el.matches('.skip-link, [data-hint], [data-activity-toggle]')) || stops.find(el => !el.matches('[data-hint], [data-activity-toggle]'));
+    const target = first && !first.matches('[data-destructive]') ? first : modal;
+    return target;
 }
 
 // opts.keepAddress: the app is moving on by itself (App.navigate, Back or
@@ -1726,6 +1743,66 @@ const DepositAccounts = {
         const shown = usable.filter(a => chosen.has(String(a.id)) || String(a.id) === keep);
         return chosen.size && usable.some(a => chosen.has(String(a.id))) ? shown : usable;
     },
+    // Customer deposits and retainers (#1237): the liability accounts
+    // Settings → Deposits lists for Record Payment's Deposit To, in the
+    // chart's order. Only active liability accounts canHoldCustomerDeposits
+    // takes (the server refuses the rest on save, and treats one ticked
+    // before it stopped qualifying as not ticked), plus
+    // `keepId` when it is one of them, so an edit keeps it even if
+    // deactivated since. [] when none is listed: the form as before.
+    customerDepositIds(s) {
+        let ids = [];
+        try { ids = JSON.parse(DepositAccounts._settings(s).customer_deposit_account_ids || '[]'); } catch (err) { ids = []; }
+        return Array.isArray(ids) ? ids.map(String).filter(v => /^\d+$/.test(v)) : [];
+    },
+    customerDeposits(accounts, s, keepId = null) {
+        const chosen = new Set(DepositAccounts.customerDepositIds(s));
+        if (!chosen.size) return [];
+        return DepositAccounts.active(accounts, keepId)
+            .filter(a => chosen.has(String(a.id)) && DepositAccounts.canHoldCustomerDeposits(a, s, accounts));
+    },
+    // The payroll liabilities (#1237): the seeded 23xx accounts a pay run,
+    // a benefits posting or a PTO accrual finds by number, and every account
+    // a payroll_*_account_id setting names, as id strings. Never a customer
+    // deposit account (the server refuses them on save, and ignores one
+    // ticked before it became one).
+    PAYROLL_NUMBERS: ['2300', '2310', '2320', '2330', '2340', '2350', '2360', '2370', '2380', '2390'],
+    payrollIds(accounts, s) {
+        const out = new Set((accounts || [])
+            .filter(a => DepositAccounts.PAYROLL_NUMBERS.includes(String(a.account_number || '')))
+            .map(a => String(a.id)));
+        const set = DepositAccounts._settings(s);
+        for (const key of Object.keys(set)) {
+            if (!/^payroll_.+_account_id$/.test(key)) continue;
+            const v = String(set[key] || '').trim();
+            if (/^\d+$/.test(v)) out.add(v);
+        }
+        return out;
+    },
+    // The construction liabilities the app posts to on its own, by the name
+    // the posting code finds them by (accounting.CONSTRUCTION_ACCOUNTS):
+    // retainage held from subs, the WIP entry's two, use tax, and Customer
+    // Deposits, whose job deposits the pay application applies (a Record
+    // Payment from it would apply that money twice). Never a customer
+    // deposit account (tests/test_retainer_account_guards.py pins the list).
+    // These are the accounts' names as stored, matched and never shown, so
+    // a nonprofit's chart is matched by the same names.
+    CONSTRUCTION_POSTED_NAMES: [
+        'Retainage Payable',
+        'Billings in Excess of Costs and Estimated Earnings',
+        'Provision for Loss on Uncompleted Contracts',
+        'Customer Deposits', // literal face: an account name matched, not shown
+        'Use Tax Payable',
+    ],
+    // a liability that is no bank or credit card account, no control
+    // account, no construction account the app posts to and no payroll
+    // account (#1237): the rule the server's save applies, less being
+    // active, which the caller decides
+    canHoldCustomerDeposits(a, s, accounts) {
+        return !!a && a.account_type === 'liability' && !a.bank_kind && !a.is_control
+            && !DepositAccounts.CONSTRUCTION_POSTED_NAMES.includes(a.name)
+            && !DepositAccounts.payrollIds(accounts, s).has(String(a.id));
+    },
     // `banks` with the default first, the rest in their own order
     defaultFirst(banks, s) {
         const d = DepositAccounts.startId(banks, s);
@@ -1782,17 +1859,50 @@ const TxnWarn = {
     // A date carried from the last entry posted (#566: the register keeps
     // it) was asked about when it was first typed; `opts.carried`, or the
     // date box's data-carried, names it, and it is not asked about again
-    // unless the date is changed.
+    // unless the date is changed. An edit asks about its date only when the
+    // date was changed: the date it was saved with, the date box's own
+    // value as the form drew it (or `opts.saved`), was asked about when it
+    // was saved (2.29.1 gate, #813).
     async ok(form, opts = {}) {
-        const date = opts.date !== undefined ? opts.date : (form && form.date ? form.date.value : '');
+        const box = form && form.date;
+        const date = opts.date !== undefined ? opts.date : (box ? box.value : '');
         const carried = opts.carried !== undefined ? opts.carried
-            : (form && form.date && form.date.dataset ? form.date.dataset.carried : undefined);
-        const message = date && date === carried ? null : TxnWarn.dateMessage(date);
+            : (box && box.dataset ? box.dataset.carried : undefined);
+        const saved = opts.saved !== undefined ? opts.saved
+            : (opts.editing && box && typeof box.defaultValue === 'string' ? box.defaultValue : undefined);
+        const unchanged = date && (date === carried || (!!saved && date === saved));
+        const message = unchanged ? null : TxnWarn.dateMessage(date);
         if (message && !confirm(message)) return false;
         if (opts.editing && TxnWarn._on('warn_edit_transaction') && !confirm(TxnWarn.EDIT_MESSAGE)) return false;
         return true;
     },
 };
+
+// One question for every line form before it saves a document with no lines,
+// or whose lines add up to $0.00: the invoice's own ("This invoice adds up to
+// $0.00. Save it anyway?"), with the kind's name in the company's words. Yes
+// goes on to the save, and what the server will not take that way it refuses
+// in a sentence the form shows; No leaves the form as it stands. A locked
+// form never gets here: its submit is answered by App.lockForms.
+const ZeroTotal = {
+    // the kind as the company says it: a nonprofit's invoice is its
+    // 'pledge' and its sales receipt its 'donation', the words its form's
+    // title and its "updated" message already use
+    noun(kind) {
+        return String(typeof T === 'function' ? T(kind) : kind).toLowerCase();
+    },
+    question(kind) { return `This ${ZeroTotal.noun(kind)} adds up to $0.00. Save it anyway?`; },
+    isZero(total) { return Math.round((Number(total) || 0) * 100) === 0; },
+    // Before a save: null for No, else the flags to send with it: {} when
+    // there is something to save, {allow_zero_total: true} when the person
+    // said yes, which the invoice's and credit memo's server check takes as
+    // its answer, so it is asked once.
+    ask(kind, total) {
+        if (!ZeroTotal.isZero(total)) return {};
+        return confirm(ZeroTotal.question(kind)) ? { allow_zero_total: true } : null;
+    },
+};
+window.ZeroTotal = ZeroTotal;
 
 // A question with two answers named for what they do, over whatever is
 // open: resolves true for `yes`, false for `no` (and for Escape). Focus
@@ -1897,17 +2007,46 @@ const CheckNumberWarn = {
 // from each sales form's recalc(), so it holds after a customer change, an
 // item pick or a new line. A box's own state is kept and restored when the
 // form switches back to a taxable customer.
+//
+// The estimate, invoice and sales receipt forms also carry the document's
+// own "Sales tax exempt" switch (#864), passed as `form`: on, every line's
+// box is held off the same way and a new line starts untaxed; a
+// non-taxable customer holds the switch on. A new document's switch starts
+// as its job is (the job picker's data-taxable) and follows a change of job.
 const TaxExempt = {
-    enforce(customers, customerId, tbody) {
+    enforce(customers, customerId, tbody, form) {
         const c = (customers || []).find(x => x.id == customerId);
-        const exempt = !!c && c.is_taxable === false;
+        const custExempt = !!c && c.is_taxable === false;
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        if (sw) {
+            if (custExempt) {
+                if (!sw.disabled) sw.dataset.was = sw.checked ? '1' : '0';
+                sw.checked = true;
+                sw.disabled = true;
+                sw.title = `${c.name} is non-taxable, so this is always sales tax exempt`;
+            } else if (sw.disabled && sw.dataset.was !== undefined) {
+                sw.disabled = false;
+                sw.checked = sw.dataset.was === '1';
+                delete sw.dataset.was;
+                sw.title = TaxExempt.SWITCH_TITLE;
+            }
+        }
+        const exempt = custExempt || (!!sw && sw.checked);
+        // the paper behind the exemption: the customer's when the customer
+        // is exempt; the job's when a taxable customer's document is exempt
+        // by its switch (or, on a form with no switch, by the job it carries)
+        const docForm = form || (tbody && tbody.closest ? tbody.closest('form') : null);
+        const byJob = !custExempt && !!c && (sw ? sw.checked : !!(docForm && docForm.dataset && docForm.dataset.exemptJob));
+        TaxExempt.certificate(docForm, custExempt || byJob ? c : null);
         if (!tbody) return exempt;
         tbody.querySelectorAll('.line-taxable').forEach(box => {
             if (exempt) {
                 if (!box.disabled) box.dataset.was = box.checked ? '1' : '0';
                 box.checked = false;
                 box.disabled = true;
-                box.title = `${c.name} is non-taxable (reseller or exempt): no sales tax on any line`;
+                box.title = custExempt
+                    ? `${c.name} is non-taxable (reseller or exempt): no sales tax on any line`
+                    : 'Marked sales tax exempt: no sales tax on any line';
             } else if (box.disabled) {
                 box.disabled = false;
                 box.checked = box.dataset.was !== '0';
@@ -1915,6 +2054,101 @@ const TaxExempt = {
             }
         });
         return exempt;
+    },
+
+    SWITCH_TITLE: 'No sales tax on any line; the PDF says the sale is exempt',
+
+    // A tax-exempt customer whose exemption certificate is missing, or
+    // expired as of the document's date, is still not charged: the form says
+    // so in the open, under the customer, and nothing is blocked. The
+    // sentence is the server's (one function decides it, the same one the
+    // API's tax_note and the customer's page read). `customer` is the
+    // form's customer when the document is exempt (the customer is marked
+    // tax exempt, or the document's own switch is on, as an exempt job
+    // sets it: then the job's certificate is the one judged), else null.
+    // The note is a
+    // polite live region, there before it is filled, and it follows the
+    // customer, the date and the job; a look that fails says nothing.
+    certificate(form, customer) {
+        if (!form || !form.querySelector || typeof API === 'undefined') return;
+        const picker = form.querySelector('[name="customer_id"]');
+        if (!picker) return;
+        let note = form.querySelector('.tax-exempt-warning');
+        if (!note) {
+            if (!customer) return;
+            const group = picker.closest('.form-group') || picker.parentNode;
+            group.insertAdjacentHTML('beforeend',
+                '<div class="tax-exempt-warning" role="status" style="color:var(--text-warning); font-size:11px; font-weight:600; margin-top:4px;"></div>');
+            note = group.querySelector('.tax-exempt-warning');
+            // the date and the job change what is true; the customer and
+            // the lines already come through each form's recalc
+            const again = () => TaxExempt.certificate(form, note._customer || null);
+            for (const name of ['date', 'start_date', 'job_id']) {
+                const box = form.querySelector(`[name="${name}"]`);
+                if (box) box.addEventListener('change', again);
+            }
+        }
+        note._customer = customer;
+        const day = form.querySelector('[name="date"]') || form.querySelector('[name="start_date"]');
+        const job = form.querySelector('select[name="job_id"]');
+        // a saved recurring invoice is judged as the API judges it: as of
+        // its next invoice's date, not the day it started, and by the job
+        // it carries (its form shows neither as a box to read)
+        const asOf = form.dataset.exemptAsOf || (day && day.value) || '';
+        const jobId = (job ? job.value : form.dataset.exemptJob) || '';
+        const sw = form.querySelector('[name="tax_exempt"]');
+        const key = customer ? [customer.id, asOf, jobId, sw ? sw.checked : ''].join('|') : '';
+        if (note.dataset.key === key) return;
+        note.dataset.key = key;
+        // another customer's sentence never stands under this one's name
+        if (!customer || note.dataset.customer !== String(customer.id)) note.textContent = '';
+        note.dataset.customer = customer ? String(customer.id) : '';
+        if (!customer) return;
+        const query = [];
+        if (asOf) query.push(`as_of=${encodeURIComponent(asOf)}`);
+        if (jobId) query.push(`job_id=${encodeURIComponent(jobId)}`);
+        if (sw) query.push(`tax_exempt=${sw.checked ? 'true' : 'false'}`);
+        API.get(`/customers/${customer.id}/exemption-warning${query.length ? '?' + query.join('&') : ''}`)
+            .then(answer => { if (note.dataset.key === key) note.textContent = (answer && answer.warning) || ''; })
+            .catch(() => { if (note.dataset.key === key) note.textContent = ''; });
+    },
+
+    // The header switch, named tax_exempt; `onchange` is the form's recalc.
+    switchHtml(on, onchange) {
+        return `<div class="form-group"><label>Sales tax</label>
+            <label style="font-weight:normal;"><input type="checkbox" name="tax_exempt" title="${TaxExempt.SWITCH_TITLE}" ${on ? 'checked' : ''} onchange="${onchange}"> Sales tax exempt</label></div>`;
+    },
+
+    // Whether the job picked in `select` is exempt (its option's data-taxable).
+    jobExempt(select) {
+        const opt = select && select.options ? select.options[select.selectedIndex] : null;
+        return !!opt && opt.value !== '' && opt.dataset && opt.dataset.taxable === '0';
+    },
+
+    // A change of job sets the switch to the job's, then `recalc` runs.
+    watchJob(form, recalc) {
+        const select = form ? form.querySelector('select[name="job_id"]') : null;
+        if (!select) return;
+        select.addEventListener('change', () => TaxExempt.followJob(form, recalc));
+    },
+
+    followJob(form, recalc) {
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        const select = form ? form.querySelector('select[name="job_id"]') : null;
+        if (!sw || !select) return;
+        if (sw.disabled) {
+            // held on by a non-taxable customer: what it goes back to
+            sw.dataset.was = TaxExempt.jobExempt(select) ? '1' : '0';
+        } else {
+            sw.checked = TaxExempt.jobExempt(select);
+        }
+        if (recalc) recalc();
+    },
+
+    // The switch's value for the save body.
+    value(form) {
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        return sw ? !!sw.checked : undefined;
     },
 };
 window.TaxExempt = TaxExempt;
@@ -1982,11 +2216,21 @@ const Nonprofit = {
             .map(f => `<option value="${f.id}" ${fundSelected === f.id ? 'selected' : ''}>${escapeHtml(f.name)}${f.is_archived ? ' (archived)' : ''}</option>`).join('');
         return `<td><select class="${cls}-fund" data-no-search><option value="">Same as header</option>${funds}</select></td>`;
     },
+    // The same cell where the form has no header class to fall back on
+    // (Quick Entry, #1051): the empty choice is "No class".
+    classCellNoHeaderHtml(cls, fundSelected) {
+        return Nonprofit.classCellHtml(cls, fundSelected)
+            .replace('<option value="">Same as header</option>', '<option value="">No class</option>');
+    },
     headHtml() { return Nonprofit.classHeadHtml() + (Nonprofit.enabled() ? `<th scope="col">Function</th>` : ''); },
+    // The Function picker and Split share the cell side by side, the picker
+    // taking what room Split leaves: a picker as wide as the cell (the line
+    // tables' rule for a field) pushed Split out over the next column's
+    // control, where the mouse could not reach it.
     cellHtml(cls, selected, fundSelected) {
-        const split = Nonprofit.enabled() && (Nonprofit._rules || []).length ? ` <button type="button" class="btn btn-sm btn-secondary np-split" title="Split this line by an allocation rule" onclick="Nonprofit.splitRow(this)">Split</button>` : '';
+        const split = Nonprofit.enabled() && (Nonprofit._rules || []).length ? `<button type="button" class="btn btn-sm btn-secondary np-split" style="flex:none;" title="Split this line by an allocation rule" onclick="Nonprofit.splitRow(this)">Split</button>` : '';
         return Nonprofit.classCellHtml(cls, fundSelected) + (Nonprofit.enabled()
-            ? `<td style="white-space:nowrap"><select class="${cls}">${Nonprofit.optionsHtml(selected, '—')}</select>${split}</td>`
+            ? `<td><span class="np-function" style="display:flex;align-items:center;gap:4px;"><select class="${cls}" style="flex:1 1 5em;min-width:5em;">${Nonprofit.optionsHtml(selected, '—')}</select>${split}</span></td>`
             : '');
     },
     fromRow(row, cls) { return row.querySelector(`.${cls}`)?.value || null; },
@@ -1995,16 +2239,30 @@ const Nonprofit = {
 
     // Split: an inline chooser under the row; on Apply the page's
     // splitApply(row, lines) clones the row into one line per share.
+    // The chooser's row is not a line: it is marked as belonging to the
+    // line above (data-line-part), so the lines under it keep their
+    // numbers, it travels with its line and goes when the line is removed;
+    // its picker is named for that line (data-line-name: nameFields keeps
+    // the number right).
     splitRow(btn) {
         const row = btn.closest('tr');
         const next = row.nextElementSibling;
-        if (next && next.classList.contains('np-split-row')) { next.remove(); return; }
+        if (next && next.classList.contains('np-split-row')) { next.remove(); btn.focus(); return; }
         const rules = (Nonprofit._rules || []).map(r => `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
-        row.insertAdjacentHTML('afterend', `<tr class="np-split-row"><td colspan="12" style="background:var(--gray-50);font-size:11px;">
-            Split this line by <select class="np-split-rule">${rules}</select>
+        const place = typeof LineOrder === 'undefined' ? 1 : LineOrder.rows(row.parentNode).indexOf(row) + 1;
+        row.insertAdjacentHTML('afterend', `<tr class="np-split-row" data-line-part><td colspan="12" style="background:var(--gray-50);font-size:11px;">
+            Split this line by <select class="np-split-rule" data-line-name aria-label="Allocation rule, line ${place}">${rules}</select>
             <button type="button" class="btn btn-sm btn-primary" onclick="Nonprofit.splitApply(this)">Apply</button>
-            <button type="button" class="btn btn-sm btn-secondary" onclick="this.closest('tr').remove()">Cancel</button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="Nonprofit.splitCancel(this)">Cancel</button>
             <span class="np-split-msg" style="margin-left:8px;color:var(--gray-500)"></span></td></tr>`);
+    },
+    // Cancel closes the chooser and hands the keyboard back to the line's
+    // Split button, where it came from.
+    splitCancel(btn) {
+        const chooser = btn.closest('tr');
+        const split = chooser.previousElementSibling && chooser.previousElementSibling.querySelector('.np-split');
+        chooser.remove();
+        if (split) split.focus();
     },
     async splitApply(btn) {
         const chooser = btn.closest('tr');
@@ -2082,7 +2340,7 @@ async function jobFormGroupHtml(selectedId, customerSelectId) {
     try { jobs = await API.get('/jobs'); } catch (e) { return ''; }
     if (!jobs.length) return '';
     const opts = jobs.map(j =>
-        `<option value="${j.id}" data-customer="${j.customer_id}" ${selectedId === j.id ? 'selected' : ''}>${escapeHtml(j.full_name || j.name)}</option>`
+        `<option value="${j.id}" data-customer="${j.customer_id}" data-taxable="${j.is_taxable === false ? '0' : '1'}" ${selectedId === j.id ? 'selected' : ''}>${escapeHtml(j.full_name || j.name)}</option>`
     ).join('');
     const bind = customerSelectId ? `data-customer-select="${customerSelectId}"` : '';
     return `<div class="form-group"><label>${T('Job')}</label>
@@ -2226,6 +2484,61 @@ const CostTypes = {
         const type = costType || (code ? code.cost_type : null);
         const t = type ? (CostTypes._list || []).find(x => x.code === type) : null;
         return (t && t.default_account_id) || null;
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Revenue by cost code (#1055) — the cost code and cost type on a SALES line
+// (invoice, sales receipt), so one item ("Project revenue") can be split per
+// code and type while the income account stays the item's. Drawn in
+// construction mode once the company has cost codes, and shown only while a
+// job is chosen (the header's, or one the line already carries); with no
+// job the line sends none. Outside construction the row keeps what a line
+// already carries (data-cost-code-id / data-cost-type), so an edit never
+// strips it.
+// ---------------------------------------------------------------------------
+const SalesCost = {
+    async load() {
+        if (typeof Terms === 'undefined' || !Terms.isConstruction()) return;
+        await Promise.all([CostCodes.load(), CostTypes.load()]);
+    },
+    on() { return typeof Terms !== 'undefined' && Terms.isConstruction() && CostCodes.any(); },
+    headHtml() {
+        if (!SalesCost.on()) return '';
+        return '<th scope="col" class="sales-cost-col" title="The cost code this revenue belongs to on the job reports">Cost Code</th>'
+            + '<th scope="col" class="sales-cost-col" title="Blank uses the cost code\'s own type">Cost Type</th>';
+    },
+    cellHtml(line) {
+        if (!SalesCost.on()) return '';
+        return `<td class="sales-cost-col"><select class="line-cost-code">${CostCodes.optionsHtml(line.cost_code_id == null ? null : Number(line.cost_code_id))}</select></td>`
+            + `<td class="sales-cost-col"><select class="line-cost-type">${CostTypes.optionsHtml(line.cost_type || null)}</select></td>`;
+    },
+    // the row's data attributes: what the line carries where no cell is drawn
+    dataAttrs(line) {
+        const dim = (v) => (v == null ? '' : escapeHtml(String(v)));
+        return `data-cost-code-id="${dim(line.cost_code_id)}" data-cost-type="${dim(line.cost_type)}"`;
+    },
+    _jobChosen(form, row) {
+        const header = form && form.job_id ? form.job_id.value : '';
+        return !!(header || (row && row.dataset.jobId));
+    },
+    // show the columns while a job is chosen on the form or a line
+    sync(form, tbody) {
+        if (!form || !SalesCost.on()) return;
+        const rows = tbody ? [...tbody.querySelectorAll('tr')] : [];
+        const shown = SalesCost._jobChosen(form, null) || rows.some(r => r.dataset.jobId);
+        form.querySelectorAll('.sales-cost-col').forEach(el => { el.hidden = !shown; });
+    },
+    // the line's cost code and type for the payload
+    fromRow(row, form) {
+        if (!SalesCost.on() || !row.querySelector('.line-cost-code')) {
+            return {
+                cost_code_id: row.dataset.costCodeId ? parseInt(row.dataset.costCodeId) : null,
+                cost_type: row.dataset.costType || null,
+            };
+        }
+        if (!SalesCost._jobChosen(form, row)) return { cost_code_id: null, cost_type: null };
+        return { cost_code_id: CostCodes.fromRow(row, 'line-cost-code'), cost_type: CostTypes.fromRow(row, 'line-cost-type') };
     },
 };
 
@@ -2426,7 +2739,10 @@ async function copyToClipboard(text, label = 'Text', el = null) {
 //   - a label written just before its field is tied to it;
 //   - a field in a table is named from its column heading and its row.
 // A field that already has a name (its own label, aria-label or
-// aria-labelledby) is left as it is.
+// aria-labelledby) is left as it is, with one exception: a field named
+// "…, line N" here is marked (data-line-name) and named again from the row
+// it is in now on every pass, so after a line is inserted, removed or moved
+// no two lines read the same and none reads another's number.
 // ---------------------------------------------------------------------------
 const _FIELD_SEL = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]), select, textarea';
 let _fieldSeq = 0;
@@ -2442,6 +2758,16 @@ function _ownName(el) {
 
 function _cellText(cell) {
     return cell && !cell.querySelector(_FIELD_SEL) ? cell.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+// A column heading's words and whether it marks its fields required: a
+// trailing "*" ("Account *") is the mark, not part of the name, so a field
+// under it is named "Account, line 2" and says it is required the way a
+// form group's field does (_requiredStar), not by a symbol in its name.
+function headingName(text) {
+    const words = String(text || '').replace(/\s+/g, ' ').trim();
+    const m = words.match(/^(.*?)\s*\*$/);
+    return m ? { name: m[1], required: true } : { name: words, required: false };
 }
 
 // A label's trailing "*" marks the field required: hidden from speech, and
@@ -2473,11 +2799,35 @@ function _tieLabel(label, field) {
     _requiredStar(label, field);
 }
 
-function _gridName(field) {
+// The words of the heading over a field. A heading that marks its column
+// required has the mark hidden from speech once (a screen reader reading
+// the heading itself does not say "star" either) and its field says it is
+// required.
+function _headingOver(h, field) {
+    const head = headingName(_cellText(h));
+    if (!head.required) return head.name;
+    for (let n = h.lastChild; n; n = n.previousSibling) {
+        if (n.nodeType === Node.ELEMENT_NODE && n.getAttribute('aria-hidden') === 'true') break;
+        if (n.nodeType !== Node.TEXT_NODE || !n.textContent.trim()) continue;
+        const m = n.textContent.match(/^(.*?)\s*\*\s*$/s);
+        if (!m) break;
+        n.textContent = m[1] + ' ';
+        const mark = document.createElement('span');
+        mark.setAttribute('aria-hidden', 'true');
+        mark.textContent = '*';
+        n.after(mark);
+        break;
+    }
+    if (!field.required) field.setAttribute('aria-required', 'true');
+    return head.name;
+}
+
+// A table field's name, and whether it is by place ("line N").
+function _gridName(field, places) {
     const cell = field.closest('td');
     const row = cell && cell.parentElement;
     const table = row && row.closest('table');
-    if (!table) return '';
+    if (!table) return { name: '', byLine: false };
     // the column heading over this cell, colspans counted
     let col = 0;
     for (const c of row.cells) { if (c === cell) break; col += c.colSpan || 1; }
@@ -2486,23 +2836,65 @@ function _gridName(field) {
     if (head) {
         let at = 0;
         for (const h of head.cells) {
-            if (col >= at && col < at + (h.colSpan || 1)) { heading = _cellText(h); break; }
+            if (col >= at && col < at + (h.colSpan || 1)) { heading = _headingOver(h, field); break; }
             at += h.colSpan || 1;
         }
     }
     // the row: the words of its first cell before this one that has any (an
     // amount isn't a row's name), or "line N" where they're all fields
+    // (a grid of lines that says so, data-line-names, is named by place
+    // whatever its cells hold: two lines can hold the same words)
+    const body = row.parentElement && row.parentElement.tagName === 'TBODY' ? row.parentElement : null;
     let rowName = '';
-    for (const c of row.cells) {
+    for (const c of body && body.hasAttribute('data-line-names') ? [] : row.cells) {
         if (c === cell) break;
         if (c.matches('.amount, .col-amount')) continue;
         rowName = _cellText(c);
         if (rowName) break;
     }
-    if (!rowName && row.parentElement && row.parentElement.tagName === 'TBODY') {
-        rowName = `line ${row.sectionRowIndex + 1}`;
+    let byLine = false;
+    if (!rowName && body) {
+        rowName = `line ${_linePlaces(body, places).get(row)}`;
+        byLine = true;
     }
-    return [heading, rowName].filter(Boolean).join(', ');
+    return { name: [heading, rowName].filter(Boolean).join(', '), byLine };
+}
+
+// Where each row of a table body is among its lines, counted once a pass.
+// A row that belongs to the line above it (data-line-part: the nonprofit
+// Split chooser) is not a line: it has that line's number, and the lines
+// under it keep theirs.
+function _linePlaces(body, places) {
+    let rows = places.get(body);
+    if (!rows) {
+        rows = new Map();
+        let n = 0;
+        for (const r of body.rows) {
+            if (!r.hasAttribute('data-line-part') || !n) n += 1;
+            rows.set(r, n);
+        }
+        places.set(body, rows);
+    }
+    return rows;
+}
+
+// A field named by its line takes the number of the line it is on now (a
+// field once named by its line stays named by its line, whatever its row's
+// cells say later); a type-ahead picker's box carries its select's name, so
+// it follows. `places` is the pass's own count of each table body's rows:
+// a row's index is looked up, not counted again for every field, so a
+// table of thousands of lines is one walk a pass.
+function _nameByPlace(field, places) {
+    const cell = field.closest('td');
+    const row = cell && cell.parentElement;
+    const body = row && row.parentElement;
+    if (!body || body.tagName !== 'TBODY') return;
+    const rows = _linePlaces(body, places);
+    const was = field.getAttribute('aria-label') || '';
+    const name = was.replace(/\bline \d+$/, `line ${rows.get(row)}`);
+    if (name !== was) field.setAttribute('aria-label', name);
+    const box = field._cbx && field._cbx.box;
+    if (box && box.getAttribute('aria-label') !== name) box.setAttribute('aria-label', name);
 }
 
 // A placeholder or title: a name, if nothing better is found.
@@ -2522,9 +2914,11 @@ function _nameFromHint(field) {
 }
 
 function nameFields(root = document) {
+    const places = new Map();
     for (const field of root.querySelectorAll(_FIELD_SEL)) {
         // out of the accessibility tree (a type-ahead picker's select,
         // whose box carries the name): nothing to name
+        if (field.hasAttribute('data-line-name')) { _nameByPlace(field, places); continue; }
         if (_ownName(field) || field.closest('[aria-hidden="true"]')) continue;
         const group = field.closest('.form-group');
         const label = group && [...group.querySelectorAll('label')].find(l => !l.querySelector(_FIELD_SEL));
@@ -2541,9 +2935,10 @@ function nameFields(root = document) {
             _tieLabel(before, field);
             continue;
         } else if (field.closest('td')) {
-            const name = _gridName(field);
+            const { name, byLine } = _gridName(field, places);
             if (name) {
                 field.setAttribute('aria-label', name);
+                if (byLine) field.setAttribute('data-line-name', '');
                 continue;
             }
         }
@@ -2711,3 +3106,171 @@ const Replace = {
         if (el && value !== undefined && value !== null) el.value = String(value);
     },
 };
+
+/**
+ * Attachments on a new document before its first save (#796). Enter Bill,
+ * Enter Expense and Enter Credit Card Charge show the Attachments strip a
+ * saved document shows. A file attached here is held by the server
+ * (POST /api/attachments/pending) and its id goes on the create call as
+ * `pending_attachments`, so the document and its files save together.
+ * Cancel, the dialog's ×, or Escape discards them; a form lost with its tab
+ * leaves them to age out after a day. One form is open at a time, so the
+ * list is module state: the form calls reset() before it opens, ids() into
+ * its body, and saved() once the create has answered.
+ */
+const PendingFiles = {
+    _files: [],
+
+    reset() { PendingFiles._files = []; },
+    ids() { return PendingFiles._files.map(f => f.id); },
+
+    stripHtml() {
+        return `
+        <div class="pending-files" data-write style="margin-top:12px; border-top:1px solid var(--gray-300); padding-top:8px;">
+            <div style="font-weight:700; font-size:12px; margin-bottom:4px;">Attachments</div>
+            <div id="pending-files-list" style="margin-bottom:8px; font-size:11px;">${PendingFiles.listHtml(PendingFiles._files)}</div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                <input type="file" id="pending-attach-file" aria-label="File to attach" style="font-size:11px;">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="PendingFiles.add()">Attach</button>
+                <span style="font-size:11px; color:var(--gray-600);">Attached when you save.</span>
+            </div>
+        </div>`;
+    },
+
+    // the files on the form, each with its size and a Remove
+    listHtml(files) {
+        if (!files || !files.length) return '<span style="color:var(--text-muted);">No attachments</span>';
+        return files.map(f =>
+            `<div style="display:flex; flex-wrap:wrap; align-items:center; gap:0 8px; padding:2px 0;">
+                <span>${escapeHtml(f.filename)}</span>
+                ${f.file_size == null ? '' : `<span style="color:var(--gray-400);">(${formatFileSize(f.file_size)})</span>`}
+                <button type="button" data-destructive aria-label="Remove ${escapeHtml(f.filename)}" class="btn btn-sm btn-danger" data-pending-id="${escapeHtml(f.id)}" onclick="PendingFiles.remove(this.dataset.pendingId)" style="padding:0 4px; font-size:10px;">X</button>
+            </div>`
+        ).join('');
+    },
+
+    render() {
+        const el = $('#pending-files-list');
+        if (el) el.innerHTML = PendingFiles.listHtml(PendingFiles._files);
+    },
+
+    async add() {
+        const input = $('#pending-attach-file');
+        if (!input?.files[0]) { toast('Select a file first', 'error'); return; }
+        const fd = new FormData();
+        fd.append('file', input.files[0]);
+        try {
+            let resp;
+            try { resp = await fetch('/api/attachments/pending', { method: 'POST', body: fd }); }
+            catch (err) { throw new Error("SlowBooks isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
+            if (!resp.ok) throw new Error(await API.responseError(resp, 'Upload failed'));
+            PendingFiles._files.push(await resp.json());
+            input.value = '';
+            PendingFiles.render();
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // taken off the form: gone from the list at once; the server's copy is
+    // dropped, or ages out if that request fails
+    async remove(id) {
+        PendingFiles._files = PendingFiles._files.filter(f => f.id !== id);
+        PendingFiles.render();
+        try { await API.del(`/attachments/pending/${encodeURIComponent(id)}`); } catch (e) { /* ages out */ }
+    },
+
+    // the create answered: the files are the document's now
+    saved() { PendingFiles._files = []; },
+
+    // the form closed without saving. Runs as the dialog closes, so it
+    // never throws or waits.
+    discard() {
+        const ids = PendingFiles.ids();
+        PendingFiles._files = [];
+        for (const id of ids) {
+            try { API.del(`/attachments/pending/${encodeURIComponent(id)}`).catch(() => {}); } catch (e) { /* ages out */ }
+        }
+    },
+};
+
+/**
+ * Activity on every document (#894): what happened to the record, who did it
+ * and when, in sentences, newest first (GET /api/activity). The panel sits
+ * under the Attachments panel, closed, its heading "Activity (N)"; the count
+ * is asked for when it is drawn and the rows when it is opened. A read, so a
+ * read-only sign-in sees it too. The sentences come from the server in the
+ * company's own words.
+ */
+const ActivityPanel = {
+    _seq: 0,
+
+    // the panel's HTML for one record; the count loads once it is on the page
+    html(type, id) {
+        const n = Number(id);
+        if (!type || !(n > 0)) return '';
+        const key = `activity-panel-${++ActivityPanel._seq}`;
+        const t = escapeHtml(type);
+        if (typeof setTimeout === 'function') setTimeout(() => ActivityPanel.loadCount(key), 0);
+        return `
+            <details id="${key}" class="activity-panel" data-activity-type="${t}" data-activity-id="${n}"
+                ontoggle="ActivityPanel.toggled(this)"
+                style="margin-top:16px; border-top:1px solid var(--gray-200); padding-top:12px;">
+                <summary data-activity-toggle style="font-size:13px; font-weight:600; cursor:pointer;">Activity<span class="activity-count"></span></summary>
+                <div class="activity-list" aria-live="polite" style="margin-top:8px; font-size:11px;"></div>
+            </details>`;
+    },
+
+    url(type, id, countOnly) {
+        let offset = 0;
+        try { offset = new Date().getTimezoneOffset(); } catch (e) { offset = 0; }
+        return `/activity?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`
+            + `&tz_offset=${offset}` + (countOnly ? '&count_only=true' : '');
+    },
+
+    setCount(panel, count) {
+        const el = panel && panel.querySelector('.activity-count');
+        if (el) el.textContent = ` (${Number(count) || 0})`;
+    },
+
+    async loadCount(key) {
+        const panel = typeof document === 'undefined' ? null : document.getElementById(key);
+        if (!panel) return;
+        try {
+            const found = await API.get(ActivityPanel.url(panel.dataset.activityType, panel.dataset.activityId, true));
+            ActivityPanel.setCount(panel, found.count);
+        } catch (e) { /* the heading stays "Activity" */ }
+    },
+
+    toggled(panel) {
+        if (panel.open && !panel.dataset.loaded) ActivityPanel.load(panel);
+    },
+
+    async load(panel) {
+        const list = panel.querySelector('.activity-list');
+        if (!list) return;
+        list.innerHTML = 'Loading...';
+        try {
+            const found = await API.get(ActivityPanel.url(panel.dataset.activityType, panel.dataset.activityId, false));
+            panel.dataset.loaded = '1';
+            ActivityPanel.setCount(panel, found.count);
+            list.innerHTML = ActivityPanel.rowsHtml(found.events || []);
+        } catch (e) {
+            list.innerHTML = `<span style="color:var(--text-muted);">${escapeHtml(e.message || 'The activity could not be read.')}</span>`;
+        }
+    },
+
+    rowsHtml(events) {
+        if (!events.length) return '<span style="color:var(--text-muted);">Nothing recorded yet.</span>';
+        return `<ul style="list-style:none; margin:0; padding:0;">${events.map(e => `
+            <li style="padding:4px 0; border-bottom:1px solid var(--gray-100);">
+                <div>${escapeHtml(e.text)}</div>
+                <div style="color:var(--gray-500);">${escapeHtml(e.when_local)}</div>
+                ${(e.details || []).length ? `<ul style="margin:2px 0 0 16px; padding:0;">${e.details.map(d => `<li>${escapeHtml(d)}</li>`).join('')}</ul>` : ''}
+            </li>`).join('')}</ul>`;
+    },
+};
+
+// the shared helper each document view calls under its Attachments panel
+function activityPanelHtml(type, id) { return ActivityPanel.html(type, id); }
+
+window.ActivityPanel = ActivityPanel;
+window.activityPanelHtml = activityPanelHtml;

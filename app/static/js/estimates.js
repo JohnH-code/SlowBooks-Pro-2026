@@ -15,7 +15,7 @@ const EstimatesPage = {
             filter: con ? {
                 id: 'est-status-filter',
                 rowSelector: '.est-row',
-                options: [['pending', 'Pending'], ['accepted', 'Accepted'], ['rejected', 'Lost'], ['converted', 'Converted']],
+                options: [['pending', 'Pending'], ['accepted', 'Accepted'], ['rejected', 'Lost'], ['converted', 'Converted'], ['void', 'Void']],
             } : null,
             headerHtml: `<button class="btn btn-primary" onclick="EstimatesPage.showForm()">+ New Estimate</button>` + capNote,
             empty: `<p>No estimates yet.</p>
@@ -32,8 +32,8 @@ const EstimatesPage = {
                     <td class="amount">${formatCurrency(est.total)}</td>
                     <td class="actions">
                         <button class="btn btn-sm btn-secondary" onclick="EstimatesPage.view(${est.id})">View</button>
-                        <button class="btn btn-sm btn-secondary" onclick="EstimatesPage.showForm(${est.id})">Edit</button>
-                        ${con ? EstimatesPage.constructionActionsHtml(est) : (est.status !== 'converted' ? `<button class="btn btn-sm btn-primary" onclick="EstimatesPage.convert(${est.id})">Convert</button>` : '')}
+                        ${est.status === 'void' ? '' : `<button class="btn btn-sm btn-secondary" onclick="EstimatesPage.showForm(${est.id})">Edit</button>`}
+                        ${est.status === 'void' ? '' : con ? EstimatesPage.constructionActionsHtml(est) : (est.status !== 'converted' ? `<button class="btn btn-sm btn-primary" onclick="EstimatesPage.convert(${est.id})">Convert</button>` : '')}
                     </td>
                 </tr>`,
         });
@@ -86,19 +86,24 @@ const EstimatesPage = {
                 <strong>Date:</strong> ${formatDate(est.date)}<br>
                 ${est.expiration_date ? `<strong>Expires:</strong> ${formatDate(est.expiration_date)}<br>` : ''}
                 <strong>Status:</strong> ${statusBadge(est.status)}
+                ${EstimatesPage.voidedNoteHtml(est)}
             </div>
             ${bodyHtml}
             ${construction && est.terms ? `<p style="margin-top:12px;white-space:pre-wrap;"><strong>Terms, inclusions and exclusions</strong>\n${escapeHtml(est.terms)}</p>` : ''}
             ${est.notes ? `<p style="margin-top:12px;color:var(--gray-500);">${escapeHtml(est.notes)}</p>` : ''}
+            ${InvoicesPage.attachmentsPanelHtml('estimate', est.id)}
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('estimate', est.id)}
             <div class="form-actions">
                 ${EstimatesPage.acceptButtonHtml(est)}
                 <button class="btn btn-secondary" onclick="window.open('/api/estimates/${est.id}/pdf','_blank')">Save PDF</button>
-                <button class="btn btn-secondary" onclick="EstimatesPage.emailEstimate(${est.id})">Email</button>
+                ${est.status === 'void' ? '' : `<button class="btn btn-secondary" onclick="EstimatesPage.emailEstimate(${est.id})">Email</button>`}
                 <button class="btn btn-secondary" onclick="window.open('/api/estimates/${est.id}/print-preview','_blank')">Print</button>
                 ${construction && est.status === 'pending' ? `<button class="btn btn-secondary" onclick="EstimatesPage.markLost(${est.id})">Mark lost</button>` : ''}
-                ${est.status !== 'converted' && !(construction && (est.bills_by_pay_app || est.status === 'rejected')) ? `<button class="btn btn-primary" onclick="EstimatesPage.convert(${est.id})">Convert to ${T('Invoice')}</button>` : ''}
+                ${est.status !== 'converted' && est.status !== 'void' && !(construction && (est.bills_by_pay_app || est.status === 'rejected')) ? `<button class="btn btn-primary" onclick="EstimatesPage.convert(${est.id})">Convert to ${T('Invoice')}</button>` : ''}
+                ${EstimatesPage.canVoid(est) ? `<button data-destructive class="btn btn-danger" onclick="EstimatesPage.void(${est.id})">Void Estimate</button>` : ''}
                 <button class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`);
+        InvoicesPage.loadAttachments('estimate', est.id);
     },
 
     // The bid, grouped by package with its allowances, alternates and unit
@@ -149,14 +154,14 @@ const EstimatesPage = {
         // the markup rows below are the GC's view; the owner's PDF can spread
         // them into the package prices instead (the form's "Show markup rows")
         const hiddenNote = est.show_markup_rows === false
-            ? '<div style="margin-top:8px;color:var(--gray-500);font-size:12px;">On the owner\'s PDF the markup rows are hidden: each package\'s price carries its share and one subtotal is printed.</div>' : '';
+            ? ' ' + hint('On the owner\'s PDF the markup rows are hidden: each package\'s price carries its share and one subtotal is printed.', 'Markup rows') : '';
         return `<div class="table-container"><table>
                 <thead><tr><th scope="col">Description</th><th scope="col" class="amount">Qty</th><th scope="col" class="amount">Rate</th><th scope="col" class="amount">Amount</th></tr></thead>
                 <tbody>${groupsHtml}</tbody>
             </table></div>
-            ${allowBlock}${altBlock}${upBlock}${hiddenNote}
+            ${allowBlock}${altBlock}${upBlock}
             <div class="invoice-totals">
-                <div class="total-row"><span class="label">Subtotal</span><span class="value">${formatCurrency(t.subtotal)}</span></div>
+                <div class="total-row"><span class="label">Subtotal${hiddenNote}</span><span class="value">${formatCurrency(t.subtotal)}</span></div>
                 ${mRow('General conditions', t.gc_pct, t.gc)}
                 ${mRow('Insurance', t.insurance_pct, t.insurance)}
                 ${mRow('Fee', t.fee_pct, t.fee)}
@@ -202,13 +207,13 @@ const EstimatesPage = {
                 <div class="form-grid">
                     <div class="form-group full-width"><label>Recipient Email *</label>
                         <input name="recipient" type="email" required value="${escapeHtml(email)}"></div>
-                    <div class="form-group"><label>CC <span class="form-hint">Optional. Separate addresses with commas.</span></label>
+                    <div class="form-group"><label>CC ${hint('Optional. Separate addresses with commas.', 'CC')}</label>
                         <input name="cc" placeholder="office@example.com"></div>
-                    <div class="form-group"><label>BCC <span class="form-hint">Optional. Hidden from the recipient.</span></label>
+                    <div class="form-group"><label>BCC ${hint('Optional. Hidden from the recipient.', 'BCC')}</label>
                         <input name="bcc" placeholder="books@example.com"></div>
                     <div class="form-group full-width"><label>Subject</label>
                         <input name="subject" placeholder="Estimate #${escapeHtml(est.estimate_number)}"></div>
-                    <div class="form-group full-width"><label>Message <span class="form-hint">Appears at the top of the email, above the attached PDF.</span></label>
+                    <div class="form-group full-width"><label>Message ${hint('Appears at the top of the email, above the attached PDF.', 'Message')}</label>
                         <textarea name="message"></textarea></div>
                 </div>
                 <div class="form-actions">
@@ -222,14 +227,16 @@ const EstimatesPage = {
         e.preventDefault();
         const form = e.target;
         try {
-            await API.post(`/estimates/${id}/email`, {
+            const res = await API.post(`/estimates/${id}/email`, {
                 recipient: form.recipient.value,
                 cc: form.cc.value.trim() || null,
                 bcc: form.bcc.value.trim() || null,
                 subject: form.subject.value.trim() || null,
                 message: form.message.value,
             });
-            toast('Estimate emailed');
+            // a copy the mail server refused is said with it
+            toast(res && res.note ? `Estimate emailed. ${res.note}` : 'Estimate emailed',
+                res && res.note ? 'warning' : 'success');
             closeModal();
         } catch (err) { toast(err.message, 'error'); }
     },
@@ -290,19 +297,30 @@ const EstimatesPage = {
         if (id) est = await API.get(`/estimates/${id}`);
         // a new construction estimate starts with the company's default terms
         else est.terms = settings.estimate_terms || '';
+        // A construction estimate's layout (#774): an estimate's own (the
+        // server's presentation_style), the company's setting for a new one.
+        EstimatesPage._style = !Terms.isConstruction() ? null
+            : (id ? (est.style || 'commercial_bid') : (settings.estimate_style === 'line_markup' ? 'line_markup' : 'commercial_bid'));
+        EstimatesPage._defaultMarkup = settings.estimate_default_markup_pct || '';
+        const lineMarkup = EstimatesPage.isLineMarkup();
         const classGroup = await classFormGroupHtml(est.class_id);
         const jobGroup = await jobFormGroupHtml(est.job_id, 'est-customer-select');
         await CostCodes.load();
         await CostTypes.load();
         await TradePackages.load();
-        if (est.lines.length === 0) est.lines = [{ item_id: '', description: '', quantity: 1, rate: 0 }];
+        if (est.lines.length === 0) est.lines = [{ item_id: '', description: '', quantity: 1, rate: 0, ...EstimatesPage.newLine() }];
 
         EstimatesPage.lineCount = est.lines.length;
         EstimatesPage._items = items;
+        // a reader without the cost side (#824) is shown the server's bid
+        // figures: the form has no unit costs to compute them from
+        EstimatesPage._readTotals = EstimatesPage.showsCost() ? null : (est.totals || null);
+        EstimatesPage._readLines = est.lines;
 
         EstimatesPage._customers = customers;
         const custOpts = customers.map(c => `<option value="${c.id}" ${est.customer_id==c.id?'selected':''}>${escapeHtml(customerLabel(c))}</option>`).join('');
 
+        PendingFiles.reset();  // files attached before the first save (#881)
         openModal(id ? 'Edit Estimate' : 'New Estimate', `
             <form id="est-form" onsubmit="EstimatesPage.save(event, ${id})">
                 <div class="form-grid">
@@ -325,13 +343,13 @@ const EstimatesPage = {
                     <div class="form-group"><label>Tax Rate (%)</label>
                         <input name="tax_rate" type="number" step="0.0001" value="${+((est.tax_rate || 0) * 100).toFixed(4)}"
                             oninput="EstimatesPage.recalc()"></div>
-                    ${classGroup}${jobGroup}
+                    ${classGroup}${jobGroup}${TaxExempt.switchHtml(!!est.tax_exempt, 'EstimatesPage.recalc()')}
                 </div>
                 <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Line Items</h3>
                 <div class="table-container table-container--scroll"><table class="line-items-table">
                     <thead><tr>
-                        <th scope="col">Item</th><th scope="col">Description</th>${EstimatesPage.pkgHead()}${EstimatesPage.kindHead()}${CostCodes.headHtml()}${CostTypes.headHtml()}<th scope="col" title='Unit cost (budget side)'>Cost</th>${EstimatesPage.unitHead()}<th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
+                        ${lineMarkup ? EstimatesPage.markupHeadHtml() : `<th scope="col">Item</th><th scope="col">Description</th>${EstimatesPage.pkgHead()}${EstimatesPage.kindHead()}${CostCodes.headHtml()}${CostTypes.headHtml()}${EstimatesPage.costHead()}${EstimatesPage.unitHead()}<th scope="col" class="col-qty">Qty</th>
+                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>`}
                     </tr></thead>
                     <tbody id="est-lines">
                         ${est.lines.map((l, i) => EstimatesPage.lineRowHtml(i, l, items)).join('')}
@@ -348,12 +366,15 @@ const EstimatesPage = {
                 ${EstimatesPage.termsBlockHtml(est)}
                 <div class="form-group" style="margin-top:12px;"><label>Notes</label>
                     <textarea name="notes">${escapeHtml(est.notes || '')}</textarea></div>
+                ${id ? '' : PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">${id ? 'Update' : 'Create'} Estimate</button>
                 </div>
-            </form>`, { wide: true });
+            </form>`, { wide: true, onClose: () => PendingFiles.discard() });
         typeof LineOrder !== 'undefined' && LineOrder.attach('#est-lines', { add: () => EstimatesPage.addLine(), changed: () => EstimatesPage.recalc() });
+        // the Tax exempt switch follows a change of job (#864)
+        TaxExempt.watchJob($('#est-form'), () => EstimatesPage.recalc());
         EstimatesPage.recalc();
     },
 
@@ -362,6 +383,19 @@ const EstimatesPage = {
     // and the Accept button all show in construction mode only; a Business or
     // Nonprofit company sees exactly the estimate form it always had.
     pkgHead() { return TradePackages.headHtml(); },
+
+    // An estimate's cost side is the contractor's own (#824): a read-only or
+    // accountant sign-in reads the estimate without it (the server leaves it
+    // out), so its form has no Cost column and no Cost of work row.
+    showsCost() {
+        const role = typeof App !== 'undefined' ? App.role : null;
+        return role !== 'readonly' && role !== 'accountant';
+    },
+    costHead() { return EstimatesPage.showsCost() ? `<th scope="col" title='Unit cost (budget side)'>Cost</th>` : ''; },
+    costCell(line) {
+        if (!EstimatesPage.showsCost()) return '';
+        return `<td><input class="line-unit-cost money" type="number" step="0.0001" value="${line.unit_cost ?? ''}" placeholder="cost" title="Unit cost; in construction mode a base or alternate line is priced at cost (the markups are rows under the subtotal)" oninput="EstimatesPage.recalc()">${EstimatesPage.keptMarkupHtml(line)}</td>`;
+    },
     kindHead() { return Terms.isConstruction() ? '<th scope="col" title="Base, allowance, alternate or unit price">Kind</th>' : ''; },
     unitHead() { return Terms.isConstruction() ? '<th scope="col" class="col-qty" title="Unit of measure">Unit</th>' : ''; },
 
@@ -399,7 +433,7 @@ const EstimatesPage = {
     },
 
     markupsBlockHtml(est) {
-        if (!Terms.isConstruction()) return '';
+        if (!Terms.isConstruction() || EstimatesPage.isLineMarkup()) return '';
         const f = (name, val, label) =>
             `<div class="form-group"><label>${label} (%)</label><input name="${name}" type="number" step="0.0001" min="0" max="999.9999" value="${+(Number(val) || 0).toFixed(4)}" oninput="EstimatesPage.recalc()"></div>`;
         return `<h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Markups</h3>
@@ -410,8 +444,7 @@ const EstimatesPage = {
                 ${f('bond_pct', est.bond_pct, 'Bond')}
             </div>
             <label style="display:block; margin-top:6px;"><input type="checkbox" name="markup_allowances" ${est.markup_allowances ? 'checked' : ''} onchange="EstimatesPage.recalc()"> Apply the markups to allowances too (off by default)</label>
-            <label style="display:block; margin-top:6px;"><input type="checkbox" name="show_markup_rows" ${est.show_markup_rows === false ? '' : 'checked'}> Show the markup rows on the owner's bid</label>
-            <div style="font-size:10px; color:var(--text-muted); margin-top:2px;">Off, the owner's PDF spreads the markups into each package's price and prints one subtotal. The totals here do not change.</div>`;
+            <label style="display:block; margin-top:6px;"><input type="checkbox" name="show_markup_rows" ${est.show_markup_rows === false ? '' : 'checked'}> Show the markup rows on the owner's bid ${hint("Off, the owner's PDF spreads the markups into each package's price and prints one subtotal. The totals here do not change.", 'Show the markup rows')}</label>`;
     },
 
     // The terms / inclusions / exclusions the owner's PDF prints above the
@@ -425,8 +458,18 @@ const EstimatesPage = {
     bidTotalsPanelHtml() {
         if (!Terms.isConstruction()) return '';
         const row = (label, id) => `<div class="total-row"><span class="label">${label}</span><span class="value" id="${id}">$0.00</span></div>`;
+        // Markup per line (#774): the owner's three figures, then the
+        // contractor's own cost, profit and margin, muted (the form is never
+        // printed; the owner's PDF carries none of it).
+        if (EstimatesPage.isLineMarkup()) return `<div class="invoice-totals" id="est-bid-totals" style="margin-top:8px;">
+            ${row('Subtotal', 'est-bid-subtotal')}
+            ${row('Tax', 'est-bid-tax')}
+            <div class="total-row grand-total"><span class="label">Total</span><span class="value" id="est-bid-grand">$0.00</span></div>
+            <div id="est-bid-profit" style="margin-top:6px; font-size:11px; color:var(--text-muted);"></div>
+            ${EstimatesPage.atCostWarningHtml()}
+        </div>`;
         return `<div class="invoice-totals" id="est-bid-totals" style="margin-top:8px;">
-            ${row('Cost of work', 'est-bid-cost')}
+            ${EstimatesPage.showsCost() ? row('Cost of work', 'est-bid-cost') : ''}
             ${row('Priced direct', 'est-bid-direct')}
             ${row('Allowances', 'est-bid-allow')}
             ${row('Subtotal', 'est-bid-subtotal')}
@@ -438,9 +481,16 @@ const EstimatesPage = {
             ${row('Bid total', 'est-bid-total')}
             ${row('Tax', 'est-bid-tax')}
             <div class="total-row grand-total"><span class="label">Total</span><span class="value" id="est-bid-grand">$0.00</span></div>
+            ${EstimatesPage.atCostWarningHtml()}
             <div id="est-bid-alternates" style="margin-top:8px; font-size:11px;"></div>
             <div id="est-bid-unitprices" style="margin-top:4px; font-size:11px;"></div>
         </div>`;
+    },
+
+    // A costed estimate whose bid equals its cost says so, in both layouts,
+    // so a bid is not saved at cost by accident (#774). No dialog.
+    atCostWarningHtml() {
+        return `<div id="est-at-cost" role="status" style="display:none; margin-top:6px; padding:4px 8px; border-left:3px solid var(--warning, #b7791f); font-size:12px;">Priced at cost: there is no markup on this estimate.</div>`;
     },
 
     // Every figure of the bid panel goes to the cent the way the server's
@@ -459,6 +509,10 @@ const EstimatesPage = {
         const factor = (1 + m('gc_pct')) * (1 + m('insurance_pct')) * (1 + m('fee_pct')) * (1 + m('bond_pct'));
         const markupAllowances = !!(form && form.markup_allowances && form.markup_allowances.checked);
         let markupBase = 0, taxedMarkupBase = 0, allowanceTotal = 0, pricedDirect = 0, subtotal = 0, taxableSubtotal = 0, anyTaxable = false;
+        // the contractor's cost (an allowance at its amount, as the server's
+        // cost_total), whether any line carries a cost, and the priced lines
+        // that carry none (#774)
+        let costTotal = 0, anyCost = false, noCost = 0;
         const alternates = [], unitPrices = [];
         $$('#est-lines tr').forEach(row => {
             // the stable line index is the data attribute, not the row's
@@ -481,18 +535,21 @@ const EstimatesPage = {
                 // taking it adds); one with no cost shows its rate price. A
                 // TAKEN one shows its cost, the figure that sits in the scope
                 // and on the owner's PDF, its markups in the rows below.
-                const shown = hasCost && !accepted ? EstimatesPage._r(cost * factor) : amount;
+                const shown = hasCost && !accepted ? EstimatesPage._r(amount * factor) : amount;
                 alternates.push({ idx: eline, desc, amount: shown, accepted });
                 if (!accepted) return;
             }
             subtotal += amount;
             if (taxable) { taxableSubtotal += amount; anyTaxable = true; }
             let base = 0;
+            // the markup base is the line's price, as the server's (a line at
+            // cost prices at its cost; one with its own markup, above it)
             if (kind === 'allowance') {
                 allowanceTotal += amount;
+                costTotal += amount;
                 if (markupAllowances) base = amount;
-            } else if (hasCost) base = cost;
-            else pricedDirect += amount;
+            } else if (hasCost) { base = amount; costTotal += cost; anyCost = true; }
+            else { pricedDirect += amount; if (amount) noCost += 1; }
             markupBase += base;
             if (taxable) taxedMarkupBase += base;
         });
@@ -507,23 +564,71 @@ const EstimatesPage = {
         const markupShare = markupBase ? EstimatesPage._r(markupTotal * taxedMarkupBase / markupBase) : 0;
         const tax = anyTaxable ? EstimatesPage._r((taxableSubtotal + markupShare) * m('tax_rate')) : 0;
         const total = EstimatesPage._r(bid + tax);
-        return { markupAllowances, markupBase, gc, insurance, fee, bond, markupTotal, pricedDirect, allowanceTotal, subtotal, bid, tax, total, alternates, unitPrices };
+        costTotal = EstimatesPage._r(costTotal);
+        // what accepting budgets as cost: the lines' cost and the general
+        // conditions, insurance and bond (the fee is the margin)
+        const profit = EstimatesPage._r(bid - costTotal - gc - insurance - bond);
+        const margin = bid ? Math.round(profit / bid * 10000) / 100 : 0;
+        return { markupAllowances, markupBase, gc, insurance, fee, bond, markupTotal, pricedDirect, allowanceTotal, subtotal, bid, tax, total, alternates, unitPrices, costTotal, anyCost, noCost, profit, margin };
+    },
+
+    // The server's bid figures in bidTotals()'s shape, for a reader whose
+    // estimate came without the cost side (#824); an alternate's handle is
+    // its line's row index, as the live panel's is.
+    readerBidTotals(t, lines) {
+        const idx = id => (lines || []).findIndex(l => l.id === id);
+        return {
+            markupAllowances: !!t.markup_allowances,
+            gc: Number(t.gc) || 0, insurance: Number(t.insurance) || 0,
+            fee: Number(t.fee) || 0, bond: Number(t.bond) || 0,
+            markupTotal: Number(t.markup_total) || 0,
+            pricedDirect: Number(t.priced_direct) || 0,
+            allowanceTotal: Number(t.allowance_total) || 0,
+            subtotal: Number(t.subtotal) || 0,
+            bid: Number(t.bid_total) || 0,
+            tax: Number(t.bid_tax) || 0,
+            total: Number(t.bid_total_with_tax) || 0,
+            alternates: (t.alternates || []).map(a => ({ idx: idx(a.id), desc: a.description || '', amount: Number(a.amount) || 0, accepted: !!a.accepted })),
+            unitPrices: (t.unit_prices || []).map(u => ({ idx: idx(u.id), desc: u.description || '', unit: u.unit || '', rate: u.rate })),
+        };
     },
 
     renderBidTotals() {
         if (!Terms.isConstruction() || !$('#est-bid-totals')) return;
-        const t = EstimatesPage.bidTotals();
+        const t = EstimatesPage._readTotals
+            ? EstimatesPage.readerBidTotals(EstimatesPage._readTotals, EstimatesPage._readLines)
+            : EstimatesPage.bidTotals();
         const set = (id, v) => { const el = $(`#${id}`); if (el) el.textContent = formatCurrency(v); };
+        // a row shows only when it says something (#774)
+        const show = (id, on) => { const el = $(`#${id}`)?.closest('.total-row'); if (el) el.style.display = on ? '' : 'none'; };
+        const warn = $('#est-at-cost');
+        if (warn) warn.style.display = t.anyCost && EstimatesPage._r(t.bid) === t.costTotal ? '' : 'none';
+        if (EstimatesPage.isLineMarkup()) {
+            set('est-bid-subtotal', t.subtotal); set('est-bid-tax', t.tax); set('est-bid-grand', t.total);
+            show('est-bid-tax', t.tax !== 0);
+            const note = $('#est-bid-profit');
+            if (note && !EstimatesPage.showsCost()) note.textContent = '';
+            else if (note) note.textContent = `Cost ${formatCurrency(t.costTotal)} · Profit ${formatCurrency(t.profit)} · Margin ${t.margin.toFixed(2)}%`
+                + (t.noCost ? ` · ${t.noCost === 1 ? '1 line has' : `${t.noCost} lines have`} no cost` : '');
+            return;
+        }
         set('est-bid-cost', t.markupBase); set('est-bid-direct', t.pricedDirect); set('est-bid-allow', t.allowanceTotal);
         set('est-bid-subtotal', t.subtotal); set('est-bid-gc', t.gc); set('est-bid-ins', t.insurance);
         set('est-bid-fee', t.fee); set('est-bid-bond', t.bond); set('est-bid-total', t.bid);
         set('est-bid-tax', t.tax); set('est-bid-grand', t.total);
+        show('est-bid-direct', t.pricedDirect !== 0); show('est-bid-allow', t.allowanceTotal !== 0);
+        show('est-bid-gc', t.gc !== 0); show('est-bid-ins', t.insurance !== 0);
+        show('est-bid-fee', t.fee !== 0); show('est-bid-bond', t.bond !== 0);
+        show('est-bid-tax', t.tax !== 0);
+        show('est-bid-markup-allow', t.allowanceTotal !== 0);
+        show('est-bid-cost', EstimatesPage._r(t.markupBase) !== EstimatesPage._r(t.subtotal));
+        show('est-bid-total', EstimatesPage._r(t.bid) !== EstimatesPage._r(t.total) || t.markupTotal !== 0);
         const ma = $('#est-bid-markup-allow');
         if (ma) ma.textContent = t.markupAllowances ? 'On' : 'Off';
         const alt = $('#est-bid-alternates');
         if (alt) alt.innerHTML = t.alternates.length
             ? '<strong>Alternates</strong> <span style="color:var(--gray-500)">(add / deduct)</span>' + t.alternates.map(a =>
-                `<div><label><input type="checkbox" ${a.accepted ? 'checked' : ''} onchange="EstimatesPage.toggleAlternate(${a.idx}, this.checked)"> ${escapeHtml(a.desc || '(alternate)')} — ${formatCurrency(a.amount)}${a.accepted ? ' <span style="color:var(--gray-500)">(taken, at cost; markups in the rows above)</span>' : ''}</label></div>`).join('')
+                `<div><label><input type="checkbox" ${a.accepted ? 'checked' : ''} onchange="EstimatesPage.toggleAlternate(${a.idx}, this.checked)"> ${escapeHtml(a.desc || '(alternate)')} — ${formatCurrency(a.amount)}${a.accepted ? ' ' + hint('(taken, at cost; markups in the rows above)', a.desc || '(alternate)') : ''}</label></div>`).join('')
             : '';
         const up = $('#est-bid-unitprices');
         if (up) up.innerHTML = t.unitPrices.length
@@ -578,6 +683,55 @@ const EstimatesPage = {
         } catch (err) { toast(err.message, 'error'); }
     },
 
+    // Void is offered on an estimate that is not void and did not become an
+    // invoice (#1128); the server refuses one a job is built on, in a sentence.
+    canVoid(est) {
+        return est.status !== 'void' && est.status !== 'converted' && !est.converted_invoice_id;
+    },
+
+    // A void estimate's who, when and why, in the open: it is the estimate's state.
+    voidedNoteHtml(est) {
+        if (est.status !== 'void') return '';
+        // stored in UTC; a stamp read back without its zone is UTC too
+        const at = est.voided_at ? String(est.voided_at) : '';
+        const when = at ? formatDate(/(Z|[+-]\d\d:?\d\d)$/i.test(at) ? at : at + 'Z') : '';
+        const by = est.voided_by ? ` by ${escapeHtml(est.voided_by)}` : '';
+        const why = est.void_reason ? `: ${escapeHtml(est.void_reason)}` : '';
+        return `<div class="estimate-voided" role="status" style="margin-top:6px;color:var(--danger, #991b1b);">Voided${when ? ' ' + when : ''}${by}${why}. It is kept with its number and left out of the closing rate.</div>`;
+    },
+
+    // Void asks first, in a dialog of its own: what voiding does, an optional
+    // reason, and Cancel before Void. The dialog opens on the reason, never
+    // on Void (NEW-32).
+    async void(id) {
+        let est;
+        try { est = await API.get(`/estimates/${id}`); }
+        catch (err) { toast(err.message, 'error'); return; }
+        openModal(`Void Estimate #${est.estimate_number}`, `
+            <form id="estimate-void-form" onsubmit="EstimatesPage.confirmVoid(event, ${est.id})">
+                <p style="margin-top:0;">Void estimate #${escapeHtml(est.estimate_number)} for ${escapeHtml(est.customer_name || '')} (${formatCurrency(est.total)})? It stays in the list with its number, marked void, and is left out of the Estimate Closing Rate. It can't be edited, converted or emailed afterwards, and a void can't be undone.</p>
+                <div class="form-group">
+                    <label for="estimate-void-reason">Reason (optional)</label>
+                    <input id="estimate-void-reason" name="reason" maxlength="500" autocomplete="off">
+                </div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" onclick="EstimatesPage.view(${est.id})">Cancel</button>
+                    <button type="submit" data-destructive class="btn btn-danger">Void Estimate</button>
+                </div>
+            </form>`);
+    },
+
+    async confirmVoid(e, id) {
+        e.preventDefault();
+        const reason = (e.target.reason.value || '').trim();
+        try {
+            await API.post(`/estimates/${id}/void`, { reason: reason || null });
+            toast('Estimate voided');
+            closeModal();
+            App.refresh();
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
     // Mark a bid lost: status rejected, the reason (optional) kept in the notes.
     async markLost(id) {
         const reason = prompt('Mark this estimate lost. Why? (optional)', '');
@@ -591,12 +745,13 @@ const EstimatesPage = {
     },
 
     lineRowHtml(idx, line, items) {
+        if (EstimatesPage.isLineMarkup()) return EstimatesPage.markupRowHtml(idx, line, items);
         return `<tr data-eline="${idx}">
             <td><select class="line-item" style="min-width:150px" onchange="EstimatesPage.itemSelected(${idx})">
                 ${ItemQuickAdd.options(items, line.item_id)}</select></td>
             <td><input class="line-desc" value="${escapeHtml(line.description || '')}"></td>
             ${EstimatesPage.pkgCell(line)}${EstimatesPage.kindCell(line)}${CostCodes.cellHtml('line-cost-code', line.cost_code_id || null)}${CostTypes.cellHtml('line-cost-type', line.cost_type || null)}
-            <td><input class="line-unit-cost money" type="number" step="0.0001" value="${line.unit_cost ?? ''}" placeholder="cost" title="Unit cost; in construction mode a base or alternate line is priced at cost (the markups are rows under the subtotal)" oninput="EstimatesPage.recalc()"></td>
+            ${EstimatesPage.costCell(line)}
             ${EstimatesPage.unitCell(line)}<td><input class="line-qty" type="number" step="0.0001" value="${line.quantity || 1}" oninput="EstimatesPage.recalc()"></td>
             <td><input class="line-rate money" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="EstimatesPage.recalc()"></td>
             <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${TaxDefault.checked(line)} onchange="EstimatesPage.recalc()"></td>
@@ -605,23 +760,75 @@ const EstimatesPage = {
         </tr>`;
     },
 
+    // --- Markup per line (#774) ----------------------------------------------
+    // A construction estimate priced line by line: Item, Description, Cost
+    // Code, Cost Type, Qty, Unit, Cost, Markup %, Price, Tax, Amount. No
+    // package, kind or Markups block; the server prices each line from its
+    // cost and markup.
+    isLineMarkup() { return Terms.isConstruction() && EstimatesPage._style === 'line_markup'; },
+
+    // What a new row starts with: the company's default markup (blank is 0).
+    newLine() {
+        return EstimatesPage.isLineMarkup() ? { markup_pct: EstimatesPage._defaultMarkup !== '' ? EstimatesPage._defaultMarkup : '0' } : {};
+    },
+
+    // a reader without the cost side (#824) gets no Cost or Markup % column
+    markupHeadHtml() {
+        const cost = EstimatesPage.showsCost()
+            ? `<th scope="col" class="col-rate" title="Unit cost">Cost</th><th scope="col" class="col-rate" title="Markup on the cost, a percent">Markup %</th>` : '';
+        return `<th scope="col">Item</th><th scope="col">Description</th>${CostCodes.headHtml()}${CostTypes.headHtml()}<th scope="col" class="col-qty">Qty</th>`
+            + `<th scope="col" class="col-qty" title="Unit of measure">Unit</th>${cost}`
+            + `<th scope="col" class="col-rate" title="Cost plus the markup; typed when the line has no cost">Price</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>`;
+    },
+
+    markupRowHtml(idx, line, items) {
+        return `<tr data-eline="${idx}">
+            <td><select class="line-item" style="min-width:150px" onchange="EstimatesPage.itemSelected(${idx})">
+                ${ItemQuickAdd.options(items, line.item_id)}</select></td>
+            <td><input class="line-desc" value="${escapeHtml(line.description || '')}"></td>
+            ${CostCodes.cellHtml('line-cost-code', line.cost_code_id || null)}${CostTypes.cellHtml('line-cost-type', line.cost_type || null)}
+            <td><input class="line-qty" type="number" step="0.0001" value="${line.quantity || 1}" oninput="EstimatesPage.recalc()"></td>
+            ${EstimatesPage.unitCell(line)}
+            ${EstimatesPage.showsCost() ? `<td><input class="line-unit-cost money" type="number" step="0.0001" value="${line.unit_cost ?? ''}" placeholder="cost" oninput="EstimatesPage.recalc()"></td>
+            <td><input class="line-markup" type="number" step="0.0001" min="-100" max="10000" value="${escapeHtml(line.markup_pct ?? '')}" oninput="EstimatesPage.recalc()"></td>` : ''}
+            <td><input class="line-rate money" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="EstimatesPage.recalc()"></td>
+            <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${TaxDefault.checked(line)} onchange="EstimatesPage.recalc()"></td>
+            <td class="col-amount line-amount">${formatCurrency((line.quantity||1) * (line.rate||0))}</td>
+            <td><button type="button" class="btn btn-sm btn-danger" aria-label="Remove line" onclick="EstimatesPage.removeLine(${idx})">X</button></td>
+        </tr>`;
+    },
+
+    // A commercial-bid line that carries its own markup (made through the
+    // API) keeps it: the markup shows under the cost, and its rate shows the
+    // marked-up price read-only (#774).
+    // It is named by its line: nameFields puts the number right as the row
+    // lands and whenever the lines change (data-line-name).
+    keptMarkupHtml(line) {
+        // kept on every company's rows, so a Business or Nonprofit save does
+        // not drop the rule that priced the line in construction (#774);
+        // only construction prices by it, so only there is it shown
+        if (line.markup_pct == null) return '';
+        if (!Terms.isConstruction()) return `<input type="hidden" class="line-markup" value="${escapeHtml(line.markup_pct)}">`;
+        return `<label style="display:block; font-size:11px; color:var(--text-muted);">+<input class="line-markup" type="number" step="0.0001" min="-100" max="10000" style="width:64px;" value="${escapeHtml(line.markup_pct)}" aria-label="Markup percent, line 1" data-line-name title="This line's own markup on its cost" oninput="EstimatesPage.recalc()">%</label>`;
+    },
+
     addLine() {
         const tbody = $('#est-lines');
         const idx = EstimatesPage.lineCount++;
-        tbody.insertAdjacentHTML('beforeend', EstimatesPage.lineRowHtml(idx, {}, EstimatesPage._items));
+        tbody.insertAdjacentHTML('beforeend', EstimatesPage.lineRowHtml(idx, EstimatesPage.newLine(), EstimatesPage._items));
         EstimatesPage.recalc();
     },
 
     removeLine(idx) {
         const row = $(`[data-eline="${idx}"]`);
-        if (row) row.remove();
-        EstimatesPage.recalc();
+        // the shared Remove line: names follow, and the keyboard stays on the form
+        if (!row || !LineOrder.removeLine(row, () => EstimatesPage.recalc())) EstimatesPage.recalc();
     },
 
     itemSelected(idx) {
         const row = $(`[data-eline="${idx}"]`);
         if (row && ItemQuickAdd.selected(row.querySelector('.line-item'), EstimatesPage._items, () => EstimatesPage.itemSelected(idx))) return;
-        const item = row && SalesLines.fillFromItem(row, EstimatesPage._items);
+        const item = row && SalesLines.fillFromItem(row, EstimatesPage._items, { allowNegative: false });
         if (item) {
             // the item's standard cost is the budget side of the line; blank
             // when the item carries none, and the user can overwrite it
@@ -633,7 +840,7 @@ const EstimatesPage = {
 
     recalc() {
         if (Terms.isConstruction()) { EstimatesPage.liftAlternateMins(); EstimatesPage.syncRatesToCost(); }
-        TaxExempt.enforce(EstimatesPage._customers, $('#est-customer-select')?.value, $('#est-lines'));
+        TaxExempt.enforce(EstimatesPage._customers, $('#est-customer-select')?.value, $('#est-lines'), $('#est-form'));
         const t = SalesLines.totals($('#est-lines'), $('#est-form [name="tax_rate"]')?.value);
         // Construction replaces the plain Subtotal/Tax/Total panel with the
         // bid panel (lines at cost, markups under the subtotal, #551); the
@@ -644,22 +851,27 @@ const EstimatesPage = {
     },
 
     // In construction mode a base/alternate row that carries a unit cost is
-    // priced AT COST: the rate box mirrors the cost, is read-only, and the
-    // amount follows (#551). Clearing the cost makes the rate editable again.
-    // Allowance and unit-price rows keep an editable rate. Runs after render,
-    // inside recalc, like liftAlternateMins — the pinned rate markup is
-    // untouched; everything here is a runtime change.
+    // priced from it: AT COST (#551), or at cost × (1 + markup / 100) when the
+    // row carries a markup (#774). The rate box shows that price, is
+    // read-only, and the amount follows. Clearing the cost makes the rate
+    // editable again and disables the row's Markup box. Allowance and
+    // unit-price rows keep an editable rate. Runs after render, inside
+    // recalc, like liftAlternateMins — the pinned rate markup is untouched;
+    // everything here is a runtime change.
     syncRatesToCost() {
         $$('#est-lines tr').forEach(row => {
             const kind = row.querySelector('.line-kind')?.value || 'base';
             const rate = row.querySelector('.line-rate');
             const ucEl = row.querySelector('.line-unit-cost');
             if (!rate || !ucEl) return;
+            const mk = row.querySelector('.line-markup');
             const atCost = (kind === 'base' || kind === 'alternate') && ucEl.value !== '' && ucEl.value != null;
+            if (mk && mk.type !== 'hidden') mk.disabled = !atCost;
             if (atCost) {
-                rate.value = ucEl.value;
+                const pct = mk && mk.value !== '' ? Number(mk.value) || 0 : null;
+                rate.value = pct === null ? ucEl.value : EstimatesPage.pricedRate(ucEl.value, mk.value);
                 rate.readOnly = true;
-                rate.title = 'At cost; the markups are lines under the subtotal';
+                rate.title = pct === null ? 'At cost; the markups are lines under the subtotal' : 'Cost plus the line\'s markup';
             } else {
                 // clearing the cost drops the mirrored rate to 0 before it
                 // unlocks, so the old cost is not left behind as a price
@@ -670,6 +882,43 @@ const EstimatesPage = {
         });
     },
 
+    // The server's priced_rate (#774) in exact arithmetic: cost and markup to
+    // four places, then cost × (1 + markup / 100) to four, half away from
+    // zero as Decimal's ROUND_HALF_UP. Floats put 3.51 at 12.5% at 3.9487.
+    _units4(text) {
+        const [whole, frac = ''] = Number(text).toFixed(8).split('.');
+        const neg = whole.startsWith('-');
+        let n = BigInt(whole.replace('-', '') + frac.slice(0, 4));
+        if (Number(frac[4]) >= 5) n += 1n;
+        return neg ? -n : n;
+    },
+    pricedRate(cost, markup) {
+        const c = EstimatesPage._units4(cost), m = EstimatesPage._units4(markup);
+        const num = c * (1000000n + m), den = 1000000n;
+        const abs = num < 0n ? -num : num;
+        let q = (abs * 2n + den) / (2n * den);
+        if (num < 0n) q = -q;
+        const neg = q < 0n, a = (neg ? -q : q).toString().padStart(5, '0');
+        return String(Number((neg ? '-' : '') + a.slice(0, -4) + '.' + a.slice(-4)));
+    },
+
+    // A line's quantity as the save sends it: 0 is a quantity (an unpriced
+    // placeholder line), only a blank box is 1.
+    qtyFromRow(row) {
+        const q = parseFloat(row.querySelector('.line-qty')?.value);
+        return Number.isFinite(q) ? q : 1;
+    },
+
+    // A line's markup as the save sends it: none when the row has no Markup
+    // box or it is blank.
+    markupFromRow(row) {
+        const mk = row.querySelector('.line-markup');
+        // a disabled box (the line has no cost) still sends what it holds:
+        // the server keeps a markup it does not price by (#774)
+        if (!mk || mk.value === '') return null;
+        return parseFloat(mk.value);
+    },
+
     async save(e, id) {
         e.preventDefault();
         const form = e.target;
@@ -678,12 +927,13 @@ const EstimatesPage = {
             lines.push({
                 item_id: ItemQuickAdd.itemId(row.querySelector('.line-item')),
                 description: row.querySelector('.line-desc')?.value || '',
-                quantity: parseFloat(row.querySelector('.line-qty')?.value) || 1,
+                quantity: EstimatesPage.qtyFromRow(row),
                 rate: parseFloat(row.querySelector('.line-rate')?.value) || 0,
                 is_taxable: row.querySelector('.line-taxable') ? row.querySelector('.line-taxable').checked : null,
                 cost_code_id: CostCodes.fromRow(row, 'line-cost-code'),
                 cost_type: CostTypes.fromRow(row, 'line-cost-type'),
                 unit_cost: row.querySelector('.line-unit-cost')?.value ? parseFloat(row.querySelector('.line-unit-cost').value) : null,
+                markup_pct: EstimatesPage.markupFromRow(row),
                 trade_package_id: TradePackages.fromRow(row, 'line-package'),
                 line_kind: row.querySelector('.line-kind')?.value || 'base',
                 unit: row.querySelector('.line-unit')?.value || null,
@@ -700,10 +950,15 @@ const EstimatesPage = {
             notes: form.notes.value || null,
             class_id: classIdFromForm(form),
             job_id: jobIdFromForm(form),
+            tax_exempt: TaxExempt.value(form),
             lines,
         };
-        // Compounding markups only exist on the construction form.
-        if (Terms.isConstruction()) {
+        // Compounding markups only exist on the commercial construction form;
+        // markup per line sends none of the bid tools (#774).
+        if (EstimatesPage.isLineMarkup()) {
+            Object.assign(data, { gc_pct: 0, insurance_pct: 0, fee_pct: 0, bond_pct: 0, markup_allowances: false, show_markup_rows: true });
+            data.terms = form.terms ? form.terms.value : null;
+        } else if (Terms.isConstruction()) {
             data.gc_pct = parseFloat(form.gc_pct?.value) || 0;
             data.insurance_pct = parseFloat(form.insurance_pct?.value) || 0;
             data.fee_pct = parseFloat(form.fee_pct?.value) || 0;
@@ -713,11 +968,16 @@ const EstimatesPage = {
             data.terms = form.terms ? form.terms.value : null;
         }
 
+        if (!ZeroTotal.ask('Estimate', EstimatesPage.recalc().total)) return;
         if (!(await TxnWarn.ok(form, { editing: !!id }))) return;
         if (!(await ClassWarn.ok(form))) return;
         try {
             if (id) { await API.put(`/estimates/${id}`, data); toast('Estimate updated'); }
-            else { await API.post('/estimates', data); toast('Estimate created'); }
+            else {
+                await API.post('/estimates', { ...data, pending_attachments: PendingFiles.ids() });
+                PendingFiles.saved();
+                toast('Estimate created');
+            }
             App.refresh();
         } catch (err) { toast(err.message, 'error'); }
     },
