@@ -82,8 +82,9 @@ const ExpensesPage = {
 
     // showForm({ card: true }): a credit card charge, the form starting on
     // the card
-    async showForm() {
-        const opts = arguments[0] || {};
+    async showForm(keepPaidFromId) {
+        const opts = keepPaidFromId && typeof keepPaidFromId === 'object' ? keepPaidFromId
+            : (keepPaidFromId ? { paid_from_account_id: Number(keepPaidFromId) } : {});
         const [vendors, accounts, payees, settings] = await Promise.all([
             API.get('/vendors?active_only=true'),
             API.get('/accounts'),
@@ -114,7 +115,7 @@ const ExpensesPage = {
         // Inventory).
         const refused = a => a.is_control && ['1100', '2000', '1200', '1300'].includes(String(a.account_number || ''));
         ExpensesPage._expenseAccounts = expenseAccts.concat(accounts.filter(a => !expenseAccts.includes(a) && a.is_active !== false && !refused(a)));
-        const paidFrom = ExpensesPage.paidFromAccounts(accounts);
+        const paidFrom = ExpensesPage.paidFromAccounts(accounts, opts.paid_from_account_id);
         const acctOpt = a => `<option value="${a.id}">${accountLabel(a)}</option>`;
         const checking = opts.card
             ? (paidFrom.find(a => a.bank_kind === 'credit_card' && a.account_number === '2100') || paidFrom.find(a => a.bank_kind === 'credit_card') || paidFrom[0])

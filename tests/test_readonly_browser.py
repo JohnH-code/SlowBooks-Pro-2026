@@ -287,7 +287,7 @@ FOUND_ON_PAGES = {
     },
     "#/batch-payments": {"Select All", "Apply Batch Payment"},
     # the other deposits' rows on the slip (#792)
-    "#/deposits": {"Add line", "Make Deposit"},
+    "#/deposits": {"+ Add Line", "Save & Close"},  # John's QuickBooks Make Deposits
     "#/quick-entry": {"Save & Next (Ctrl+Enter)"},
     "#/bill-entry": {"Save & Next (Ctrl+Enter)"},
     "#/csv": {"Import"},

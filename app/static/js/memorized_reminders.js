@@ -46,7 +46,7 @@ const MemorizedReminders = {
                 <td>${escapeHtml(MemorizedReminders._kindWord(r.kind))}</td>
                 <td><strong>${escapeHtml(r.party || r.name)}</strong>${r.memo ? `<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(r.memo)}</div>` : ''}</td>
                 <td class="amount">${formatCurrency(r.amount)}</td>
-                <td style="text-align:right;">${r.status === 'active' ? `<button type="button" class="btn btn-sm btn-primary" onclick="MemorizedReminders.enter('${escapeHtml(r.kind)}', ${Number(r.id)})">Enter</button>` : ''}</td>
+                <td style="text-align:right;">${r.status === 'active' ? `<button type="button" class="btn btn-sm btn-primary" data-kind="${escapeHtml(r.kind)}" onclick="MemorizedReminders.enter(this.dataset.kind, ${Number(r.id)})">Enter</button>` : ''}</td>
             </tr>`).join('');
         openModal('Memorized transactions due', `
             <p style="margin-bottom:8px;">Due today or in the next ${data.days} day${data.days === 1 ? '' : 's'}:</p>

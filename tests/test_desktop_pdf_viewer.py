@@ -369,19 +369,16 @@ def test_old_viewing_copies_are_cleared(home):
 def test_print_keeps_no_copy_in_the_users_folders(
     home, launched, monkeypatch, tmp_path
 ):
+    """2.32.0 (#1030) prints the PDF through the Mac's own print panel from
+    memory: nothing is written to the user's folders or the data folder."""
     monkeypatch.setattr(dl.sys, "platform", "darwin")
     sent = []
-
-    class Done:
-        returncode = 0
-
     monkeypatch.setattr(
-        dl.subprocess, "run", lambda args, **kw: sent.append(args) or Done()
+        dl, "mac_print_pdf", lambda data, title: sent.append((data, title))
     )
     pdf = base64.b64encode(b"%PDF-1.7 invoice").decode()
     got = dl.PickerApi(3001).print_document_pdf("Invoice_1002.pdf", pdf)
     assert got == {"success": True}
+    assert sent == [(b"%PDF-1.7 invoice", "Invoice_1002.pdf")]
     assert not (home / "Documents" / "SlowBooks Pro").exists()
-    spooled = list((tmp_path / "data" / "print").glob("*.pdf"))
-    assert len(spooled) == 1 and spooled[0].name.endswith("Invoice_1002.pdf")
-    assert str(spooled[0]) in sent[0][2]
+    assert not list((tmp_path / "data").rglob("*.pdf"))

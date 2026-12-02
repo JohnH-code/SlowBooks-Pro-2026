@@ -543,8 +543,11 @@
 
     // showForm({ card: true }) starts on a credit card;
     // showForm({ paid_from_account_id }) on that account.
+    // showForm(id), as 2.32.0's edit from a report line calls it (#1005),
+    // is showForm({ paid_from_account_id: id }).
     ExpensesPage.showForm = async function () {
-        const opts = arguments[0] || {};
+        const arg = arguments[0];
+        const opts = arg && typeof arg === 'object' ? arg : (arg ? { paid_from_account_id: Number(arg) } : {});
         ExpensesPage._qbAgain = ExpensesPage._qbSaved = ExpensesPage._qbPrint = null;
         ExpensesPage._qbForm = true;
         ExpensesPage._editId = opts.edit ? opts.edit.id : null;
@@ -572,7 +575,7 @@
         // card's when asked for one, else the account given's, else a bank.
         const given = opts.paid_from_account_id && accounts.find(a => a.id === opts.paid_from_account_id);
         const kind = opts.card ? 'credit_card' : ((given && given.bank_kind) || 'bank');
-        const paidFrom = ExpensesPage.paidFromAccounts(accounts)
+        const paidFrom = ExpensesPage.paidFromAccounts(accounts, opts.paid_from_account_id)
             .filter(a => a.bank_kind === kind && (a.is_active !== false || (given && a.id === given.id)));
         // the one last used of that kind, as QuickBooks remembers it
         const recent = given ? [] : await API.get('/expenses?limit=25').catch(() => []);

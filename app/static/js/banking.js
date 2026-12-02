@@ -982,26 +982,6 @@ const BankingPage = {
     _hidingVoided() {
         return typeof Store !== 'undefined' && Store.get(BankingPage._hideVoidedKey()) === '1';
     },
-    // John's build: Newest first, kept like Hide voided. The list reads
-    // newest to oldest, each row still with its running balance, and opens
-    // at its top; the entry row stays at the foot of the window.
-    _newestFirstKey() {
-        return BankingPage._hideVoidedKey().replace('hide-voided', 'newest-first');
-    },
-    _newestFirst() {
-        return typeof Store !== 'undefined' && Store.get(BankingPage._newestFirstKey()) === '1';
-    },
-    async regNewestFirst(box, id) {
-        if (typeof Store !== 'undefined') {
-            if (box.checked) Store.set(BankingPage._newestFirstKey(), '1');
-            else Store.remove(BankingPage._newestFirstKey());
-        }
-        const keyboard = typeof App !== 'undefined' && typeof App.keyboardFocus === 'function' && App.keyboardFocus();
-        BankingPage._openAtNewest = true;  // the newest entries, either way round
-        await BankingPage.go(BankingPage._regUrl(id));
-        const again = document.getElementById('reg-newest-first');
-        if (again) focusFor(again, keyboard);
-    },
     _withoutVoided(entries) {
         let off = 0;
         const shown = [];
@@ -1412,8 +1392,7 @@ const BankingPage = {
         // opened, not drawn again in place (#728): the page under it is not
         // this register (a filter changed, a save, a void redraw it in place)
         const bar = document.querySelector('#reg-filters');
-        BankingPage._openAtEnd = BankingPage._openAtNewest || !(bar && bar.dataset.account === String(id));
-        BankingPage._openAtNewest = false;
+        BankingPage._openAtEnd = !(bar && bar.dataset.account === String(id));
         const q = query || {};
         await BankingPage._openCompany();  // whose From is kept
         const f = BankingPage._regFilterFrom(q);

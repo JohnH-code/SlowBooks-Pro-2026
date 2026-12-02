@@ -117,10 +117,8 @@
     }
 
     CCChargesPage.setNewestFirst = function (on) {
-        if (typeof Store !== 'undefined') {
-            if (on) Store.set(BankingPage._newestFirstKey(), '1');
-            else Store.remove(BankingPage._newestFirstKey());
-        }
+        // the bank register's own Sort choice (2.32.0, #903), so the two agree
+        BankingPage._keepRegPref('sort', on ? 'newest' : '');
         App.refresh();
     };
 
