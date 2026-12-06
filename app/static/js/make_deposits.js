@@ -33,15 +33,20 @@
     const qa = (c, sel) => Array.from(c.form.querySelectorAll(sel));
 
     async function load(editId) {
-        const [pending, accounts, classes, settings, deposit] = await Promise.all([
+        const [pending, accounts, classes, settings, deposit, customers, vendors] = await Promise.all([
             API.get('/deposits/pending'),
             API.get('/accounts'),
             API.get('/classes').catch(() => []),
             API.get('/settings').catch(() => ({})),
             editId ? API.get(`/deposits/${editId}`) : Promise.resolve(null),
+            API.get('/customers?active_only=true').catch(() => []),
+            API.get('/vendors?active_only=true').catch(() => []),
         ]);
+        const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
         const c = {
             accounts, classes, deposit,
+            customers: customers.slice().sort(byName),
+            vendors: vendors.slice().sort(byName),
             canada: settings.sales_tax_system === 'canada' && !!settings.hst_account_id,
             rate: (parseFloat(settings.hst_rate || '13') || 0) / 100,
             rateText: settings.hst_rate || '13',
@@ -61,6 +66,54 @@
         return c.accounts
             .filter(a => (a.is_active !== false || a.id === selected) && a.id !== skip && a.account_number !== '1200')
             .map(a => `<option value="${a.id}"${a.id === selected ? ' selected' : ''}>${accountLabel(a)}</option>`).join('');
+    }
+
+    // Received From, as QuickBooks has it: a name from the lists (customers
+    // and vendors), typed into and picked, or "+ New Customer" / "+ New
+    // Vendor" to set one up there and then (the name typed comes along,
+    // Combobox._handOn). What is saved is the name, as the line's words. A
+    // name on a saved deposit that is on neither list stays as it was.
+    function fromOptions(c, current) {
+        const cur = String(current || '').trim();
+        const low = cur.toLowerCase();
+        const on = list => list.some(x => String(x.name || '').trim().toLowerCase() === low);
+        let chosen = false;  // the first name that matches, should two
+        const opt = (kind, x) => {
+            const name = String(x.name || '').trim();
+            const hit = !!cur && !chosen && name.toLowerCase() === low;
+            if (hit) chosen = true;
+            const sel = hit ? ' selected' : '';
+            return `<option value="${kind}:${x.id}" data-name="${escapeHtml(name)}"${sel}>${escapeHtml(name)}</option>`;
+        };
+        const kept = cur && !on(c.customers) && !on(c.vendors)
+            ? `<option value="__kept__" data-name="${escapeHtml(cur)}" selected>${escapeHtml(cur)}</option>` : '';
+        return `<option value=""></option>`
+            + `<option value="__newc__">+ ${T('New Customer')}</option><option value="__newv__">+ ${T('New Vendor')}</option>`
+            + kept
+            + (c.customers.length ? `<optgroup label="${T('Customers')}">${c.customers.map(x => opt('c', x)).join('')}</optgroup>` : '')
+            + (c.vendors.length ? `<optgroup label="${T('Vendors')}">${c.vendors.map(x => opt('v', x)).join('')}</optgroup>` : '');
+    }
+
+    // the name a line's Received From holds ('' for none or a "+ New")
+    const fromName = tr => {
+        const sel = tr.querySelector('.qbd-from');
+        const o = sel && sel.selectedOptions[0];
+        return o && o.dataset.name ? o.dataset.name : '';
+    };
+
+    let newSeq = 0;
+    function fromCell(c, l) {
+        const n = ++newSeq;
+        return `<td class="qbd-from-cell"><select class="qbd-from" data-search aria-label="Received from" onchange="DepositsPage.qbFromChanged(this)">${fromOptions(c, l.received_from)}</select>
+            <div class="qbd-new-name" style="display:none; margin-top:4px; padding:6px; border:1px solid var(--gray-300); border-radius:4px; background:var(--primary-light);"
+                onkeydown="DepositsPage.qbNewNameKey(event)">
+                <div class="qbd-new-title" style="font-weight:700; font-size:11px; margin-bottom:4px;"></div>
+                <input id="qbd-from-${n}-new-name" class="qbd-new-input" placeholder="Name *" aria-required="true" aria-label="New name" maxlength="200" style="width:100%; margin-bottom:4px;">
+                <div style="display:flex; gap:6px;">
+                    <button type="button" class="btn btn-sm btn-primary" onclick="DepositsPage.qbSaveNewName(this)">Save</button>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick="DepositsPage.qbCancelNewName(this)">Cancel</button>
+                </div>
+            </div></td>`;
     }
 
     const refOf = p => (DepositsPage._ref ? DepositsPage._ref(p) : (p.check_number || p.reference || ''));
@@ -167,7 +220,7 @@
     function otherRow(c, l = {}) {
         const exempt = l.tax_code !== 'H';
         return `<tr class="qbd-other" data-tax="${escapeHtml(String(l.tax_amount || 0))}">
-            <td><input class="qbd-from" value="${escapeHtml(l.received_from || '')}" maxlength="120" aria-label="Received from"></td>
+            ${fromCell(c, l)}
             <td><select class="qbd-acct" aria-label="From account"><option value="">Choose...</option>${acctOptions(c, l.account_id || null, c.bankId)}</select></td>
             <td><input class="qbd-memo" value="${escapeHtml(l.memo || '')}" maxlength="160" aria-label="Memo"></td>
             <td><input class="qbd-chq" value="${escapeHtml(l.check_number || '')}" maxlength="20" aria-label="Cheque number"></td>
@@ -264,6 +317,72 @@
         recalc(c);
     };
 
+    // "+ New Customer" / "+ New Vendor": the quick add under the line's
+    // Received From; any other choice puts it away
+    DepositsPage.qbFromChanged = function (sel) {
+        const panel = sel.closest('td').querySelector('.qbd-new-name');
+        const kind = sel.value === '__newc__' ? 'customer' : sel.value === '__newv__' ? 'vendor' : null;
+        if (!kind) { panel.style.display = 'none'; return; }
+        panel.dataset.kind = kind;
+        panel.querySelector('.qbd-new-title').textContent = `Quick Add ${T(kind === 'customer' ? 'Customer' : 'Vendor')}`;
+        const input = panel.querySelector('.qbd-new-input');
+        input.setAttribute('aria-label', `${T(kind === 'customer' ? 'Customer' : 'Vendor')} name`);
+        panel.style.display = '';
+        setTimeout(() => input.focus(), 0);
+    };
+
+    DepositsPage.qbNewNameKey = function (e) {
+        // Enter adds the name (not the deposit's Save & Close); Escape
+        // leaves the quick add, not the window
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); DepositsPage.qbSaveNewName(e.target); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); DepositsPage.qbCancelNewName(e.target); }
+    };
+
+    DepositsPage.qbCancelNewName = function (el) {
+        const td = el.closest('td');
+        td.querySelector('.qbd-new-name').style.display = 'none';
+        td.querySelector('.qbd-new-input').value = '';
+        const sel = td.querySelector('.qbd-from');
+        sel.value = '';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    DepositsPage.qbSaveNewName = async function (el) {
+        const c = ctx(el);
+        const td = el.closest('td');
+        const panel = td.querySelector('.qbd-new-name');
+        const input = td.querySelector('.qbd-new-input');
+        const name = input.value.trim();
+        const kind = panel.dataset.kind;
+        if (!name) { toast('Type the name first', 'error'); input.focus(); return; }
+        const list = kind === 'customer' ? c.customers : c.vendors;
+        const same = list.find(x => String(x.name || '').trim().toLowerCase() === name.toLowerCase());
+        try {
+            const made = same || await API.post(kind === 'customer' ? '/customers' : '/vendors', { name });
+            if (!same) list.push(made);
+            const value = `${kind === 'customer' ? 'c' : 'v'}:${made.id}`;
+            const label = T(kind === 'customer' ? 'Customers' : 'Vendors');
+            // every line's list gains the name; this line takes it
+            qa(c, 'select.qbd-from').forEach(sel => {
+                if (sel.querySelector(`option[value="${value}"]`)) return;
+                let group = Array.from(sel.querySelectorAll('optgroup')).find(g => g.label === label);
+                if (!group) { group = document.createElement('optgroup'); group.label = label; sel.appendChild(group); }
+                const o = document.createElement('option');
+                o.value = value; o.dataset.name = made.name; o.textContent = made.name;
+                group.appendChild(o);
+            });
+            const sel = td.querySelector('.qbd-from');
+            sel.value = value;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            input.value = '';
+            panel.style.display = 'none';
+            if (!same) toast(`${T(kind === 'customer' ? 'Customer' : 'Vendor')} "${made.name}" set up`);
+            const acct = td.closest('tr').querySelector('.qbd-acct');
+            const box = acct && acct._cbx ? acct._cbx.box : acct;
+            if (box) box.focus();
+        } catch (err) { toast(err.message, 'error'); }
+    };
+
     DepositsPage.qbRecalc = function (el) { const c = ctx(el); if (c) recalc(c); };
 
     // another bank: its own account comes off the From Account lists
@@ -282,7 +401,7 @@
         qa(c, '.qbd-lines tr.qbd-other').forEach((tr, i) => {
             const account = parseInt(tr.querySelector('.qbd-acct').value, 10) || null;
             const amount = r2(netOf(tr));
-            const from = tr.querySelector('.qbd-from').value.trim();
+            const from = fromName(tr);
             const memo = tr.querySelector('.qbd-memo').value.trim();
             const chq = tr.querySelector('.qbd-chq').value.trim();
             if (!account && !amount && !from && !memo && !chq) return;  // a blank line
@@ -368,7 +487,7 @@
 
     function started(c) {
         return c.picked.size > 0 || qa(c, '.qbd-lines tr.qbd-other').some(tr =>
-            netOf(tr) || tr.querySelector('.qbd-acct').value || tr.querySelector('.qbd-from').value.trim())
+            netOf(tr) || tr.querySelector('.qbd-acct').value || fromName(tr))
             || !!(parseFloat(q(c, '.qbd-cb-amt').value) || 0);
     }
 
