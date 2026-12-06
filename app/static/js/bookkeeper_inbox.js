@@ -111,14 +111,21 @@ const BookkeeperInbox = {
     // statement (outstanding), and the difference it would start at.
     reviewReconciliation(file, it) {
         this._open = { file, id: it.id, kind: it.kind };
-        const row = r => `<tr><td>${r.date ? formatDate(r.date) : ''}</td><td>${escapeHtml(r.description || '')}</td><td class="amount">${formatCurrency(r.amount || 0)}</td></tr>`;
+        // A line in the books opens on a double-click (or Enter), as a
+        // register line does in QuickBooks: the document behind it, to
+        // change or void (openLine). A statement line has nothing to open.
+        const row = r => {
+            const open = r.link ? ` class="clickable" tabindex="0" data-link="${escapeHtml(r.link)}" title="Double-click to open"
+                ondblclick="BookkeeperInbox.openLine(this)" onkeydown="if (event.key === 'Enter') BookkeeperInbox.openLine(this)"` : '';
+            return `<tr${open}><td>${r.date ? formatDate(r.date) : ''}</td><td>${escapeHtml(r.description || '')}</td><td class="amount">${formatCurrency(r.amount || 0)}</td></tr>`;
+        };
         const table = (title, rows, note) => rows.length ? `<h4 style="margin:14px 0 4px;">${title} (${rows.length})</h4>
             ${note ? `<p style="font-size:12px; margin:0 0 4px; color:var(--text-muted);">${note}</p>` : ''}
             <div class="table-container" style="max-height:220px; overflow:auto;"><table><thead><tr><th scope="col">Date</th><th scope="col">Description</th><th scope="col" class="amount">Amount</th></tr></thead>
             <tbody>${rows.map(row).join('')}</tbody></table></div>` : '';
         const source = (this._files.find(f => f.file === file) || {}).source || [];
         const ok = !it.problems.length;
-        openModal(`Reconcile ${escapeHtml(it.account || '')}`, `
+        openModal(`Reconcile ${escapeHtml(it.account || '')}`, `<div id="bk-recon-review"></div>
             ${source.length ? `<p style="font-size:12px;">Statement: ${source.map(s => this._link(file, s)).join(' &middot; ')}</p>` : ''}
             <div class="form-grid">
               <div class="form-group"><label>Statement date</label><div>${it.statement_date ? formatDate(it.statement_date) : ''}</div></div>
@@ -129,6 +136,7 @@ const BookkeeperInbox = {
             ${it.problems.length ? `<ul style="margin:8px 0; padding-left:18px;">${it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`).join('')}</ul>` : ''}
             ${it.questions.length ? `<ul style="margin:8px 0; padding-left:18px;">${it.questions.map(q => `<li>${escapeHtml(q)}</li>`).join('')}</ul>` : ''}
             ${table('On the statement, not in the books', it.missing || [], 'Enter these first (the agent may have prepared them above in this inbox); they match as soon as they are in the books.')}
+            ${(it.matched || []).length || (it.outstanding || []).length ? '<p style="font-size:12px; margin:10px 0 0; color:var(--text-muted);">Double-click a matched or outstanding line to open it; when you close it, this comes back up to date.</p>' : ''}
             ${table('Matched', it.matched || [])}
             ${table('In the books, not on the statement (outstanding)', it.outstanding || [])}
             <div class="form-actions">
@@ -136,6 +144,55 @@ const BookkeeperInbox = {
               <button type="button" class="btn btn-primary" data-write ${ok ? '' : 'disabled title="Fix the items above first"'} onclick="BookkeeperInbox.startReconciliation()">Start reconciliation</button>
             </div>`, { wide: true });
         document.getElementById('modal')?.classList.add('modal--wide');
+    },
+
+    // A matched or outstanding line, opened over the inbox as a register
+    // line opens (App.openOver). Once that document and anything opened
+    // from it (Edit, Void) is closed, the inbox is drawn again and this
+    // statement's review reopens, matched afresh against the books.
+    openLine(tr) {
+        const link = tr && tr.dataset.link;
+        const back = this._open;
+        if (!link || !back) return;
+        if (App.openOver(null, link) !== false) { location.hash = link; return; }
+        this._watchBack(back.file, back.id, link);
+    },
+
+    _watchBack(file, id, link) {
+        clearInterval(this._backTimer);
+        const started = Date.now();
+        let opened = false, hiddenSince = null, seq = App._navSeq;
+        const stop = () => { clearInterval(this._backTimer); this._backTimer = null; };
+        const path = h => String(h || '').replace(/\?.*$/, '');
+        // a void moves on to the document's own list (#/expenses after an
+        // expense's Void): that is the way back here too
+        const list = path(App.pageUnder('#' + String(link).replace(/^#/, '')));
+        this._backTimer = setInterval(async () => {
+            const overlay = $('#modal-overlay');
+            const shown = overlay && !overlay.classList.contains('hidden');
+            const review = document.getElementById('bk-recon-review');
+            // the review gone from the dialog: the document took its place
+            // (shown or, a quick Void, closed already)
+            if (!review) opened = true;
+            if (shown) {
+                hiddenSince = null;
+                if (review && opened) return stop();   // the review is back already
+                if (review && Date.now() - started > 15000) return stop();  // it never opened
+                return;
+            }
+            // closed: wait out a moment's gap (the review giving way to the
+            // document, or a save's redraw: App.refresh closes the document,
+            // redraws the page, then opens it again)
+            if (seq !== App._navSeq) { seq = App._navSeq; hiddenSince = null; }
+            hiddenSince = hiddenSince || Date.now();
+            if (Date.now() - hiddenSince < 800) return;
+            stop();
+            if (!opened) return;                       // the review itself was closed
+            const here = path(location.hash);
+            if (here !== '#/bookkeeper' && here !== list) return;
+            await App.navigate('#/bookkeeper');
+            this.review(file, id);
+        }, 200);
     },
 
     async startReconciliation() {

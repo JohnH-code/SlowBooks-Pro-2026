@@ -407,7 +407,7 @@ def _recon_candidates(db: Session, account: Account, through: date):
     from app.models.transactions import Transaction, TransactionLine
     from app.services.bank_register import is_debit_normal
 
-    from app.services.bank_register import references_for
+    from app.services.bank_register import references_for, source_link
 
     rows = (
         db.query(TransactionLine, Transaction)
@@ -433,6 +433,9 @@ def _recon_candidates(db: Session, account: Account, through: date):
                 "reference": (refs.get(txn.id) or "").strip(),
                 "description": (txn.description or "").strip(),
                 "cleared": bool(tl.cleared),
+                # where the line opens, as a register line's does: the
+                # document behind it, or its journal entry
+                "link": (source_link(txn) or f"/#/journal/{txn.id}").lstrip("/"),
             }
         )
     return out
@@ -608,6 +611,7 @@ def _resolve_reconciliation(db: Session, item: dict) -> dict:
                 "amount": c["amount"],
                 "line_id": c["line_id"],
                 "description": sl.get("description") or c["description"],
+                "link": c["link"],
             }
             for sl, c in matched
         ],
@@ -625,6 +629,7 @@ def _resolve_reconciliation(db: Session, item: dict) -> dict:
                 "amount": c["amount"],
                 "description": c["description"],
                 "reference": c["reference"],
+                "link": c["link"],
             }
             for c in outstanding
         ],

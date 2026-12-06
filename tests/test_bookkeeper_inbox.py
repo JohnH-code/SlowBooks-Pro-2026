@@ -207,6 +207,13 @@ def test_the_screen_is_there():
     assert 'href="#/bookkeeper"' in index
 
 
+def test_a_reviewed_line_opens_on_a_double_click():
+    js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
+    assert 'ondblclick="BookkeeperInbox.openLine(this)"' in js
+    assert "App.openOver(null, link)" in js
+    assert "this.review(file, id)" in js
+
+
 def test_a_folder_typed_from_the_top_of_the_disk_is_found_in_home(
     tmp_path, monkeypatch
 ):
@@ -275,6 +282,10 @@ def test_a_statement_is_matched_and_starts_a_reconciliation(
     _drop(folder, "rbc.json", [item])
     (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
     assert len(it["matched"]) == 2 and len(it["outstanding"]) == 1
+    # each line in the books says where it opens (a double-click on the
+    # review): the expense behind it
+    for line in it["matched"] + it["outstanding"]:
+        assert line["link"].startswith("#/expenses/"), line
     assert it["problems"] == ["Not in the books: 2026-11-30 Service charge -12.00"]
     # refused until the service charge is in the books
     r = client.post("/api/bookkeeper/inbox/rbc.json/1/reconcile")
