@@ -71,21 +71,25 @@
     // Received From, as QuickBooks has it: a name from the lists (customers
     // and vendors), typed into and picked, or "+ New Customer" / "+ New
     // Vendor" to set one up there and then (the name typed comes along,
-    // Combobox._handOn). What is saved is the name, as the line's words. A
-    // name on a saved deposit that is on neither list stays as it was.
-    function fromOptions(c, current) {
+    // Combobox._handOn). Saved as the standard Make Deposits saves it: the
+    // customer or vendor itself (customer_id / vendor_id), its name the
+    // line's words. A saved line comes back on its customer; else on the
+    // name (a customer first, as QuickBooks' name list does); a name on
+    // neither list stays as it was.
+    function fromOptions(c, current, customerId) {
         const cur = String(current || '').trim();
         const low = cur.toLowerCase();
+        const byId = customerId && c.customers.some(x => x.id === customerId);
         const on = list => list.some(x => String(x.name || '').trim().toLowerCase() === low);
         let chosen = false;  // the first name that matches, should two
         const opt = (kind, x) => {
             const name = String(x.name || '').trim();
-            const hit = !!cur && !chosen && name.toLowerCase() === low;
+            const hit = !chosen && (byId ? kind === 'c' && x.id === customerId : !!cur && name.toLowerCase() === low);
             if (hit) chosen = true;
             const sel = hit ? ' selected' : '';
             return `<option value="${kind}:${x.id}" data-name="${escapeHtml(name)}"${sel}>${escapeHtml(name)}</option>`;
         };
-        const kept = cur && !on(c.customers) && !on(c.vendors)
+        const kept = !byId && cur && !on(c.customers) && !on(c.vendors)
             ? `<option value="__kept__" data-name="${escapeHtml(cur)}" selected>${escapeHtml(cur)}</option>` : '';
         return `<option value=""></option>`
             + `<option value="__newc__">+ ${T('New Customer')}</option><option value="__newv__">+ ${T('New Vendor')}</option>`
@@ -100,11 +104,20 @@
         const o = sel && sel.selectedOptions[0];
         return o && o.dataset.name ? o.dataset.name : '';
     };
+    // { customer_id } or { vendor_id } for a name from the lists, else the
+    // name as typed ({ received_from }), as the standard screen sends it
+    const fromPayload = tr => {
+        const sel = tr.querySelector('.qbd-from');
+        const m = /^([cv]):(\d+)$/.exec(sel ? sel.value : '');
+        if (m) return m[1] === 'c' ? { customer_id: Number(m[2]) } : { vendor_id: Number(m[2]) };
+        const name = fromName(tr);
+        return { received_from: name || null };
+    };
 
     let newSeq = 0;
     function fromCell(c, l) {
         const n = ++newSeq;
-        return `<td class="qbd-from-cell"><select class="qbd-from" data-search aria-label="Received from" onchange="DepositsPage.qbFromChanged(this)">${fromOptions(c, l.received_from)}</select>
+        return `<td class="qbd-from-cell"><select class="qbd-from" data-search aria-label="Received from" onchange="DepositsPage.qbFromChanged(this)">${fromOptions(c, l.received_from, l.customer_id)}</select>
             <div class="qbd-new-name" style="display:none; margin-top:4px; padding:6px; border:1px solid var(--gray-300); border-radius:4px; background:var(--primary-light);"
                 onkeydown="DepositsPage.qbNewNameKey(event)">
                 <div class="qbd-new-title" style="font-weight:700; font-size:11px; margin-bottom:4px;"></div>
@@ -407,8 +420,8 @@
             if (!account && !amount && !from && !memo && !chq) return;  // a blank line
             if (!account || !amount) { bad = bad || `Line ${i + 1} needs a From Account and an amount`; return; }
             out.push({
-                account_id: account, amount,
-                received_from: from || null, memo: memo || null, check_number: chq || null,
+                account_id: account, amount, ...fromPayload(tr),
+                memo: memo || null, check_number: chq || null,
                 ...(taxed(c, tr) ? { tax_code: 'H', tax_amount: r2(taxOf(c, tr)) } : {}),
             });
         });
@@ -516,7 +529,7 @@
             if (Number(l.amount) < 0 && !cashBack) { cashBack = l; continue; }
             const tax = taxLines.find(t => t.description === `GST/HST — ${l.description || ''}`);
             if (tax) taxLines.splice(taxLines.indexOf(tax), 1);
-            addLine(c, { ...parse(l.description), account_id: l.account_id, amount: Number(l.amount), tax_code: tax ? 'H' : 'E', tax_amount: tax ? Number(tax.amount) : 0 });
+            addLine(c, { ...parse(l.description), customer_id: l.customer_id || null, account_id: l.account_id, amount: Number(l.amount), tax_code: tax ? 'H' : 'E', tax_amount: tax ? Number(tax.amount) : 0 });
         }
         // a GST/HST line not matched to one stays a line of its own
         for (const t of taxLines) addLine(c, { ...parse(t.description), account_id: t.account_id, amount: Number(t.amount), tax_code: 'E' });

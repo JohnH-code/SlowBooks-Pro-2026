@@ -108,9 +108,10 @@ def test_received_from_lists_customers_and_vendors_and_sets_up_a_new_one(
         settle(page, handled)
         dep = max(_deposits(client), key=lambda d: d["id"])
         detail = client.get(f"/api/deposits/{dep['id']}").json()
-        assert [ln["description"] for ln in detail["other_lines"]] == [
-            "Quillfeather Ltd"
-        ], detail["other_lines"]
+        # saved as the standard screen saves it: the customer itself
+        assert [
+            (ln["description"], ln["customer_id"]) for ln in detail["other_lines"]
+        ] == [("Quillfeather Ltd", made[0]["id"])], detail["other_lines"]
     finally:
         page.close()
 

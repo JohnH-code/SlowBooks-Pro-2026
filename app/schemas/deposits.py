@@ -53,6 +53,8 @@ class DepositOtherLineOut(BaseModel):
     account_number: str = ""
     description: str = ""
     amount: Decimal
+    # the customer the line's money came from, when it names one
+    customer_id: Optional[int] = None
 
 
 class DepositDetailResponse(DepositResponse):
@@ -73,6 +75,12 @@ class DepositDetailResponse(DepositResponse):
 class DepositOtherLineIn(StrictModel):
     account_id: int
     amount: Decimal
+    # who it came from, as the standard Make Deposits saves it (#792): a
+    # customer or a vendor on the lists, else a name typed in. A customer's
+    # name goes on the ledger line with it, so the money shows on that
+    # customer's reports.
+    customer_id: Optional[int] = None
+    vendor_id: Optional[int] = None
     received_from: Optional[str] = None
     memo: Optional[str] = None
     # John's build, as QuickBooks Canada's Make Deposits: the cheque number

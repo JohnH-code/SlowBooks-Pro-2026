@@ -316,6 +316,7 @@ def get_deposit(deposit_id: int, db: Session = Depends(get_db)):
                 account_number=(ln.account.account_number or "") if ln.account else "",
                 description=ln.description or "",
                 amount=Decimal(str(ln.credit or 0)) - Decimal(str(ln.debit or 0)),
+                customer_id=ln.customer_id,
             )
             for ln in others
         ],
@@ -442,7 +443,7 @@ def create_deposit(data: DepositCreate, db: Session = Depends(get_db)):
     others = _other_deposit_lines(db, data.other_lines, uf_id, bank_account)
     payments_total = total
     if others:
-        total = _q(payments_total + sum((a for _, a, _ in others), Decimal("0")))
+        total = _q(payments_total + sum((o[1] for o in others), Decimal("0")))
         if data.total is not None and data.line_ids == [] and _q(data.total) != total:
             raise HTTPException(
                 status_code=400,
@@ -469,13 +470,14 @@ def create_deposit(data: DepositCreate, db: Session = Depends(get_db)):
                 "description": f"Deposit to {bank_account.name}",
             }
         )
-    for acct, amount, words in others:
+    for acct, amount, words, customer_id in others:
         journal_lines.append(
             {
                 "account_id": acct.id,
                 "debit": -amount if amount < 0 else Decimal("0"),
                 "credit": amount if amount > 0 else Decimal("0"),
                 "description": words,
+                "customer_id": customer_id,
             }
         )
 
@@ -502,9 +504,42 @@ def create_deposit(data: DepositCreate, db: Session = Depends(get_db)):
     }
 
 
+def _deposit_line_name(db: Session, ln) -> tuple:
+    """Who an other line came from, as the standard Make Deposits takes it
+    (#792): (name, customer id). A customer named is that customer, its
+    name the line's words and its id on the ledger line; a vendor named is
+    that vendor's name (a ledger line holds no vendor); else the name typed,
+    if any. Both named, or one that isn't on its list, is refused."""
+    from app.models.contacts import Customer, Vendor
+
+    if ln.customer_id and ln.vendor_id:
+        raise HTTPException(
+            status_code=400,
+            detail="A deposit line names both a customer and a vendor; choose the one it came from",
+        )
+    if ln.customer_id:
+        customer = db.get(Customer, ln.customer_id)
+        if customer is None:
+            raise HTTPException(
+                status_code=404,
+                detail="The customer on a deposit line is not on the customer list",
+            )
+        return customer.name, customer.id
+    if ln.vendor_id:
+        vendor = db.get(Vendor, ln.vendor_id)
+        if vendor is None:
+            raise HTTPException(
+                status_code=404,
+                detail="The vendor on a deposit line is not on the vendor list",
+            )
+        return vendor.name, None
+    return (ln.received_from or "").strip(), None
+
+
 def _other_deposit_lines(db: Session, lines, uf_id, bank_account) -> list:
-    """(account, amount, words) for a deposit's other lines: money put
-    straight in from another account, a negative line being cash back. An H
+    """(account, amount, words, customer id) for a deposit's other lines:
+    money put straight in from another account, a negative line being cash
+    back. An H
     line (John's build) adds its GST/HST, collected, as its own line to the
     company's GST/HST account."""
     others = []
@@ -527,17 +562,18 @@ def _other_deposit_lines(db: Session, lines, uf_id, bank_account) -> list:
                 ),
             )
         cheque = (ln.check_number or "").strip()
+        name, customer_id = _deposit_line_name(db, ln)
         words = " — ".join(
             w
             for w in (
-                (ln.received_from or "").strip(),
+                name,
                 (ln.memo or "").strip(),
                 f"Chq {cheque}" if cheque else "",
             )
             if w
         )
         words = words[:300] or f"Deposit to {bank_account.name}"
-        others.append((acct, amount, words))
+        others.append((acct, amount, words, customer_id))
         if (ln.tax_code or "").upper() == "H":
             if tax_account is None:
                 from app.services import hst
@@ -564,7 +600,9 @@ def _other_deposit_lines(db: Session, lines, uf_id, bank_account) -> list:
 
                 tax = _q(amount * hst.rate(db))
             if tax:
-                others.append((db.get(Account, tax_account), tax, f"GST/HST — {words}"))
+                others.append(
+                    (db.get(Account, tax_account), tax, f"GST/HST — {words}", None)
+                )
     return others
 
 
@@ -594,7 +632,7 @@ def _repost_deposit(db: Session, txn, data, bank_account, held, uf_id) -> list:
         chosen = held
     payments_total = _q(sum((Decimal(str(ln.debit)) for ln in chosen), Decimal("0")))
     others = _other_deposit_lines(db, data.other_lines, uf_id, bank_account)
-    total = _q(payments_total + sum((a for _, a, _ in others), Decimal("0")))
+    total = _q(payments_total + sum((o[1] for o in others), Decimal("0")))
     if total <= 0:
         raise HTTPException(status_code=400, detail="Deposit amount must be positive")
     old_bank = next((ln for ln in txn.lines if ln.debit > 0), None)
@@ -631,13 +669,14 @@ def _repost_deposit(db: Session, txn, data, bank_account, held, uf_id) -> list:
                 "description": label,
             }
         )
-    for acct, amount, words in others:
+    for acct, amount, words, customer_id in others:
         lines.append(
             {
                 "account_id": acct.id,
                 "debit": -amount if amount < 0 else Decimal("0"),
                 "credit": amount if amount > 0 else Decimal("0"),
                 "description": words,
+                "customer_id": customer_id,
             }
         )
     uncleared = replace_journal_lines(
