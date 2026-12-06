@@ -151,3 +151,41 @@ def test_a_saved_name_on_neither_list_stays_as_it_was(
         assert got == ["__kept__", "Someone Unlisted", "Someone Unlisted"], got
     finally:
         page.close()
+
+
+def test_a_saved_deposit_moves_to_another_bank_from_deposit_to(
+    browser, company, client, seed_accounts
+):
+    r = client.post(
+        "/api/deposits",
+        json={
+            "deposit_to_account_id": seed_accounts["1000"].id,
+            "date": "2031-11-09",
+            "other_lines": [
+                {"account_id": seed_accounts["4000"].id, "amount": "2300.00"}
+            ],
+        },
+    )
+    dep_id = r.json()["transaction_id"]
+    savings = seed_accounts["1010"].id
+    page, handled = _open(browser, company)
+    try:
+        _visit(page, handled, "#/deposits")
+        _hide_splash(page)
+        page.evaluate(f"async () => {{ await DepositsPage.editDeposit({dep_id}); }}")
+        page.wait_for_selector("#modal-body tr.qbd-other .cbx-input", timeout=5000)
+        assert not page.evaluate(
+            "() => document.querySelector('#modal-body form.qb-deposit').bank.disabled"
+        )
+        page.evaluate(
+            """(id) => { const s = document.querySelector('#modal-body form.qb-deposit').bank;
+                s.value = String(id); s.dispatchEvent(new Event('change', { bubbles: true })); }""",
+            savings,
+        )
+        page.evaluate(
+            "() => DepositsPage.qbSave(document.querySelector('#modal-body form.qb-deposit'), 'close')"
+        )
+        settle(page, handled)
+        assert client.get(f"/api/deposits/{dep_id}").json()["account_id"] == savings
+    finally:
+        page.close()

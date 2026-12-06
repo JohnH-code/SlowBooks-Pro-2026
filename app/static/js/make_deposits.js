@@ -156,7 +156,7 @@
             </div>
             <div class="qbd-top">
                 <label for="${id}-bank-acct">Deposit To</label>
-                <select id="${id}-bank-acct" name="bank" onchange="DepositsPage.qbBankChanged(this)" ${d ? 'disabled title="A saved deposit stays on its bank account; void it and deposit again to move it"' : ''}>${banks.length ? banks.map(a =>
+                <select id="${id}-bank-acct" name="bank" onchange="DepositsPage.qbBankChanged(this)" ${d && d.reconciled ? 'disabled title="This deposit is on a reconciled statement, so it stays in this account"' : ''}>${banks.length ? banks.map(a =>
                     `<option value="${a.id}"${a.id === c.bankId ? ' selected' : ''}>${escapeHtml(a.name)}</option>`).join('') : '<option value="">No bank accounts</option>'}</select>
                 <label for="${id}-date">Date</label>
                 <input id="${id}-date" name="date" type="date" required value="${escapeHtml(d ? d.date : todayISO())}" ${d && d.reconciled ? 'disabled' : ''}>
@@ -465,6 +465,8 @@
         try {
             if (d) {
                 const body = { reference: form.memo.value || null, line_ids: lineIds, other_lines: lines };
+                // Deposit To changed on a saved deposit moves it, as QuickBooks does
+                if (!form.bank.disabled && form.bank.value) body.deposit_to_account_id = parseInt(form.bank.value, 10);
                 if (!dateField.disabled) body.date = dateField.value;
                 if (classSel) body.class_id = classId;
                 const saved = await API.put(`/deposits/${d.id}`, body);

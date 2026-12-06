@@ -124,3 +124,7 @@ class DepositUpdate(StrictModel):
     # given, the deposit is reposted from its payments and these; left out,
     # they stay as they are
     other_lines: Optional[list[DepositOtherLineIn]] = None
+    # John's build, as QuickBooks: the bank it goes into can be changed on a
+    # saved deposit (with other_lines, from Make Deposits); not once the
+    # deposit is on a reconciled statement
+    deposit_to_account_id: Optional[int] = None

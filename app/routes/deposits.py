@@ -639,6 +639,19 @@ def _repost_deposit(db: Session, txn, data, bank_account, held, uf_id) -> list:
     old_total = _q(old_bank.debit) if old_bank else Decimal("0")
     new_date = data.date if data.date is not None else txn.date
     recon = reconciled_on(db, txn)
+    if (
+        recon is not None
+        and old_bank is not None
+        and old_bank.account_id != bank_account.id
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"This deposit was reconciled on the "
+                f"{date_text(recon.statement_date)} statement, so it stays in "
+                f"{db.get(Account, old_bank.account_id).name}."
+            ),
+        )
     if recon is not None and (new_date != txn.date or total != old_total):
         raise HTTPException(
             status_code=400,
@@ -742,8 +755,24 @@ def update_deposit(deposit_id: int, data: DepositUpdate, db: Session = Depends(g
         .all()
     )
     # John's build: Make Deposits sends the whole deposit — its payments and
-    # its other lines — and it is reposted from them
+    # its other lines — and it is reposted from them; Deposit To may move it
+    # to another bank, as QuickBooks lets a saved deposit be moved
     if data.other_lines is not None:
+        if (
+            data.deposit_to_account_id is not None
+            and data.deposit_to_account_id != bank_account.id
+        ):
+            moved_to = db.get(Account, data.deposit_to_account_id)
+            if moved_to is None or moved_to.bank_kind != "bank":
+                raise HTTPException(
+                    status_code=400, detail="Deposit To must be a bank account"
+                )
+            if moved_to.is_active is False:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{moved_to.name} is inactive; choose another bank account",
+                )
+            bank_account = moved_to
         uncleared = _repost_deposit(db, txn, data, bank_account, held, uf_id)
         db.commit()
         out = get_deposit(txn.id, db)
