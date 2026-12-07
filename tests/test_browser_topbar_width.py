@@ -19,7 +19,6 @@ from tests.test_theme_contrast import browser_fixture  # noqa: E402,F401  (the f
 MEASURE = """() => {
     const bar = document.getElementById('topbar');
     const company = document.getElementById('topbar-company');
-    company.textContent = 'Riverbend Construction Services LLC';
     const right = document.querySelector('.topbar-right').getBoundingClientRect();
     const support = document.getElementById('support-btn').getBoundingClientRect();
     return {
@@ -74,7 +73,7 @@ MORE_LIST = """() => [...document.querySelectorAll('#topbar-more-menu > *')]
         1600,
     ],
 )
-def test_the_company_name_keeps_its_room_beside_contact_support(browser, width):
+def test_the_bar_fits_beside_contact_support_without_the_company_name(browser, width):
     page = _open(browser, width, 800, "#/")
     got = page.evaluate(MEASURE)
     listed = []
@@ -83,7 +82,9 @@ def test_the_company_name_keeps_its_room_beside_contact_support(browser, width):
         listed = page.evaluate(MORE_LIST)
     page.close()
     assert got["window"] == width
-    assert got["company"] >= 100, got
+    # John's build (6 Dec 2026): the company is named in the window title
+    # and status bar, not the top bar, so the bar's room goes to shortcuts
+    assert got["company"] == 0, got
     assert got["support"] >= 80, got  # the button still says Contact support
     assert got["right"] <= width, got
     assert got["overflow"] <= 0, got

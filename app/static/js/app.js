@@ -2957,11 +2957,15 @@ const App = {
         if (!name || name === 'My Company') return;
         const companyEl = $('#status-company');
         if (companyEl) companyEl.textContent = `Company: ${name}`;
-        // the window / tab title and the topbar brand say whose books these are
+        // the window / tab title says whose books these are. John's build
+        // (6 Dec 2026): not the top bar as well; the window title and the
+        // status bar already name the company, and the room goes to
+        // shortcuts. Left empty, the bar's CSS hides it and its separator;
+        // the element stays for the Server Edition company switch.
         document.title = `${name} — SlowBooks Pro 2026`;
         App.setWindowTitle(name);
         const brand = $('#topbar-company');
-        if (brand) brand.textContent = name;
+        if (brand) brand.textContent = '';
     },
 
     // The company's own logo in the top bar (2.32.0), where the product's
