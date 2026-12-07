@@ -32,7 +32,7 @@ def test_the_fast_rack_saves_a_list_with_johns_buttons(client):
 def test_johns_four_buttons_join_the_rack_and_open_what_exists():
     app_js = (ROOT / "app/static/js/app.js").read_text(encoding="utf-8")
     for rid, how in [
-        ("write_cheques", "ExpensesPage.showForm"),
+        ("write_cheques", "#/expenses"),
         ("pay_bills", "BillsPage.showPayForm"),
         ("bookkeeper", "#/bookkeeper"),
         ("enter_cheques", "#/expenses"),
@@ -57,3 +57,9 @@ def test_the_page_loads_it_after_the_rack_and_the_app():
     at = index.index("topbar_shortcuts.js")
     assert at > index.index('src="/static/js/app.js"')
     assert at > index.index("fast_rack.js")
+
+
+def test_write_cheques_opens_what_the_banking_menu_opens():
+    menubar = (ROOT / "app/static/js/menubar.js").read_text(encoding="utf-8")
+    assert "['Write Cheques', '#/expenses']" in menubar
+    assert "id: 'write_cheques', label: 'Write Cheques', kind: 'nav', target: '#/expenses'" in JS

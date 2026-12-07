@@ -24,7 +24,9 @@ const TopbarShortcuts = {
         enter_cheques: 'enter_cheques',
     },
     ADD: [
-        { id: 'write_cheques', label: 'Write Cheques', kind: 'action', target: 'ExpensesPage.showForm', open: () => ExpensesPage.showForm(), write: true },
+        // the Write Cheques screen the Banking menu opens (John, 7 Dec 2026:
+        // "I prefer the banking menu one"), not a blank cheque on its own
+        { id: 'write_cheques', label: 'Write Cheques', kind: 'nav', target: '#/expenses', page: 'expenses' },
         { id: 'pay_bills', label: 'Pay Bills', kind: 'action', target: 'BillsPage.showPayForm', open: () => BillsPage.showPayForm(), write: true },
         { id: 'bookkeeper', label: 'Bookkeeper Inbox', kind: 'nav', target: '#/bookkeeper', page: 'bookkeeper' },
         { id: 'enter_cheques', label: 'Enter Cheques', kind: 'nav', target: '#/expenses', page: 'expenses' },
