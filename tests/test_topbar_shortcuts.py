@@ -1,8 +1,9 @@
-"""John's build: the top bar's shortcuts are chosen per company.
+"""John's build: the top bar's buttons are 2.32.0's Fast Rack (#912).
 
-Settings → Top Bar ticks which shortcuts follow Home and in what order
-(app/static/js/topbar_shortcuts.js); the choice is the company setting
-topbar_shortcuts. Left blank, Slowbooks' own bar is not touched."""
+John's own Settings → Top Bar (per company, setting topbar_shortcuts) was
+retired on 6 Dec 2026 ("maybe we don't need the customization anymore").
+topbar_shortcuts.js now adds the four buttons only his build had to the
+rack's list, and copies a company's old choice into its Fast Rack once."""
 
 from pathlib import Path
 
@@ -10,62 +11,49 @@ ROOT = Path(__file__).resolve().parent.parent
 JS = (ROOT / "app/static/js/topbar_shortcuts.js").read_text(encoding="utf-8")
 
 
-def test_the_choice_is_a_company_setting(client):
+def test_the_old_setting_is_still_read_for_the_carry_over(client):
     assert client.get("/api/settings").json()["topbar_shortcuts"] == ""
     r = client.put(
-        "/api/settings",
-        json={"topbar_shortcuts": "write_cheques,make_deposits,enter_bills,bookkeeper"},
+        "/api/settings", json={"topbar_shortcuts": "write_cheques,bookkeeper"}
     )
     assert r.status_code == 200, r.text
-    got = client.get("/api/settings").json()["topbar_shortcuts"]
-    assert got == "write_cheques,make_deposits,enter_bills,bookkeeper"
+    r = client.put("/api/settings", json={"topbar_shortcuts": ""})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/settings").json()["topbar_shortcuts"] == ""
 
 
-def test_every_shortcut_opens_a_page_or_form_that_exists():
+def test_the_fast_rack_saves_a_list_with_johns_buttons(client):
+    items = ["home", "write_cheques", "deposits", "enter_bill", "bookkeeper"]
+    r = client.put("/api/preferences/fast_rack", json={"value": {"items": items}})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/preferences/fast_rack").json()["value"]["items"] == items
+
+
+def test_johns_four_buttons_join_the_rack_and_open_what_exists():
     app_js = (ROOT / "app/static/js/app.js").read_text(encoding="utf-8")
-    for nav in [
-        "#/deposits",
-        "#/bookkeeper",
-        "#/cc-charges",
-        "#/banking",
-        "#/expenses",
-        "#/customers",
-        "#/vendors",
-        "#/quick-entry",
-        "#/bill-entry",
-        "#/journal",
-        "#/memorized",
-        "#/accounts",
-        "#/reports",
+    for rid, how in [
+        ("write_cheques", "ExpensesPage.showForm"),
+        ("pay_bills", "BillsPage.showPayForm"),
+        ("bookkeeper", "#/bookkeeper"),
+        ("enter_cheques", "#/expenses"),
     ]:
-        assert f"'{nav}'" in JS
-        assert f"'{nav[1:]}'" in app_js, nav
-    for form in [
-        "ExpensesPage.showForm",
-        "BillsPage.showForm",
-        "BillsPage.showPayForm",
-        "InvoicesPage.showForm",
-        "PaymentsPage.showForm",
-        "CustomersPage.showForm",
-    ]:
-        assert f"'{form}'" in JS
+        assert f"id: '{rid}'" in JS and f"target: '{how}'" in JS
+        if how.startswith("#/"):
+            assert f"'{how[1:]}'" in app_js, how
+    assert "FastRack.CATALOG.push(item)" in JS
 
 
-def test_the_page_loads_it_after_the_app():
+def test_the_old_choice_is_carried_over_once():
+    assert "API.put('/preferences/' + FastRack.KEY" in JS
+    assert "if (!FastRack.items)" in JS  # a rack already saved is kept
+    assert "await TopbarShortcuts._rackLoad" in JS
+    assert "API.put('/settings', { topbar_shortcuts: '' })" in JS
+    # no Settings → Top Bar section any more
+    assert "settings-topbar" not in JS and "SettingsPage.render" not in JS
+
+
+def test_the_page_loads_it_after_the_rack_and_the_app():
     index = (ROOT / "index.html").read_text(encoding="utf-8")
-    assert index.index("topbar_shortcuts.js") > index.index('src="/static/js/app.js"')
-
-
-def test_the_company_choice_is_drawn_by_the_fast_rack():
-    """Since 2.32.0 the bar's buttons are the Fast Rack (#912), which drew
-    over the company's Top Bar choice (John, 6 Dec 2026: "the Top Bar does
-    not match the choices in Settings"). The choice now feeds the rack."""
-    from pathlib import Path
-
-    js = (
-        Path(__file__).resolve().parents[1] / "app/static/js/topbar_shortcuts.js"
-    ).read_text()
-    assert "rack.saved = function" in js and "TopbarShortcuts._company" in js
-    assert "rack.render()" in js
-    for added in ("'write_cheques'", "'pay_bills'", "'bookkeeper'", "'enter_cheques'"):
-        assert added in js
+    at = index.index("topbar_shortcuts.js")
+    assert at > index.index('src="/static/js/app.js"')
+    assert at > index.index("fast_rack.js")
