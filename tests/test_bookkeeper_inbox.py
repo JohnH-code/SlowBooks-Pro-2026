@@ -452,3 +452,40 @@ def test_the_hst_screen_is_there():
     js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
     assert "reviewHst(file, it)" in js and "/hst-paid`" in js
     assert "Record payment" in js
+
+
+def test_one_bank_line_matches_several_entries_in_the_books(
+    client, seed_accounts, folder
+):
+    """Nov 2026: RBC's one "BR TO BR" transfer of $200,019.90, kept in the
+    books as two cheques, $100,000.00 and $100,019.90."""
+    vid = _vendor(client, "Vaughan Mills")
+    _spend(client, seed_accounts, vid, "2026-11-03", 100000.00)
+    _spend(client, seed_accounts, vid, "2026-11-03", 100019.90)
+    _spend(client, seed_accounts, vid, "2026-11-30", 38.00)
+    item = {
+        "id": "1",
+        "kind": "reconciliation",
+        "account": "Checking",
+        "statement_date": "2026-11-30",
+        "opening_balance": "0.00",
+        "closing_balance": "-200057.90",
+        "lines": [
+            {"date": "2026-11-02", "description": "PAY-FILE FEES", "amount": "-2.00"},
+            {"date": "2026-11-02", "description": "Monthly fee", "amount": "-6.00"},
+            {
+                "date": "2026-11-04",
+                "description": "BR TO BR - 5633",
+                "amount": "-200019.90",
+            },
+            {"date": "2026-11-05", "description": "Activity fee", "amount": "-30.00"},
+        ],
+    }
+    _drop(folder, "rbc.json", [item])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == [] and it["difference"] == 0
+    assert it["outstanding"] == []
+    transfer = [m for m in it["matched"] if m["description"] == "BR TO BR - 5633"]
+    assert sorted(m["amount"] for m in transfer) == [-100019.90, -100000.00]
+    r = client.post("/api/bookkeeper/inbox/rbc.json/1/reconcile")
+    assert r.status_code == 200, r.text

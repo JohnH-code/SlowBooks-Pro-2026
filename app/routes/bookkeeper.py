@@ -501,7 +501,40 @@ def _match(statement_lines: list, candidates: list) -> tuple:
             for sl in group:
                 missing.remove(sl)
                 matched.append((sl, c))
+    # One statement line to several book entries: a transfer of
+    # $200,019.90 the books keep as two deposits of $100,000.00 and
+    # $100,019.90.
+    for sl in list(missing):
+        entries = _entries_for(sl, free)
+        if entries:
+            missing.remove(sl)
+            for c in entries:
+                free.remove(c)
+                matched.append((sl, c))
     return matched, missing, free
+
+
+def _entries_for(sl: dict, free: list):
+    """Two to six of the book entries left over, each within the window of
+    the statement line ``sl`` and on its side, that add up to it exactly;
+    None if none do."""
+    from itertools import combinations
+
+    amount = _money(sl.get("amount"))
+    if amount is None:
+        return None
+    when = _as_date(sl.get("date"))
+    near = [
+        c
+        for c in free
+        if (c["amount"] > 0) == (amount > 0)
+        and (when is None or abs((c["date"] - when).days) <= MATCH_DAYS)
+    ][:14]
+    for size in range(2, min(6, len(near)) + 1):
+        for combo in combinations(near, size):
+            if abs(sum(c["amount"] for c in combo) - amount) < 0.005:
+                return list(combo)
+    return None
 
 
 def _group_for(c: dict, missing: list):
