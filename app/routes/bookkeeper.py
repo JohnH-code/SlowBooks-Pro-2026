@@ -679,11 +679,6 @@ def reconcile(name: str, item_id: str, db: Session = Depends(get_db)):
     ticked, for John to look over and finish on the reconcile screen.
     Refused while anything on the statement isn't in the books or it
     doesn't come to $0.00."""
-    from decimal import Decimal
-
-    from app.models.transactions import TransactionLine
-    from app.services import reconciliation as rc
-
     folder = _need_folder(db)
     path = _in(folder, name)
     data = _read(path)
@@ -693,6 +688,26 @@ def reconcile(name: str, item_id: str, db: Session = Depends(get_db)):
     got = _resolve_reconciliation(db, item)
     if got["problems"]:
         raise HTTPException(status_code=400, detail="; ".join(got["problems"]))
+    recon = _start_ticked(db, got)
+    db.commit()
+    item["entered"] = {
+        "type": "reconciliation",
+        "id": recon.id,
+        "on": date.today().isoformat(),
+    }
+    _write(path, data)
+    return {"reconciliation_id": recon.id, "filed": _settle(folder, path, data)}
+
+
+def _start_ticked(db: Session, got: dict):
+    """Start the reconciliation, every line the statement matched ticked;
+    a line ticked earlier but not on this statement is unticked (it stays
+    for a later statement)."""
+    from decimal import Decimal
+
+    from app.models.transactions import TransactionLine
+    from app.services import reconciliation as rc
+
     recon = rc.start(
         db,
         got["account_id"],
@@ -704,7 +719,6 @@ def reconcile(name: str, item_id: str, db: Session = Depends(get_db)):
         line = db.get(TransactionLine, m["line_id"])
         if line is not None and not line.cleared:
             line.cleared = True
-    # a line ticked earlier but not on this statement stays for later
     on_statement = {m["line_id"] for m in got["matched"]}
     for c in _recon_candidates(
         db, db.get(Account, got["account_id"]), recon.statement_date
@@ -712,14 +726,65 @@ def reconcile(name: str, item_id: str, db: Session = Depends(get_db)):
         if c["cleared"] and c["line_id"] not in on_statement:
             line = db.get(TransactionLine, c["line_id"])
             line.cleared = False
-    db.commit()
-    item["entered"] = {
-        "type": "reconciliation",
-        "id": recon.id,
-        "on": date.today().isoformat(),
-    }
-    _write(path, data)
-    return {"reconciliation_id": recon.id, "filed": _settle(folder, path, data)}
+    db.flush()
+    return recon
+
+
+@router.post("/inbox/finish-balanced")
+def finish_balanced(db: Session = Depends(get_db)):
+    """John's choice (6 Dec 2026): a prepared reconciliation that balances
+    is signed off by Slowbooks itself when the inbox is opened. Only when
+    every statement line matches an entry in the books, it comes to $0.00
+    exactly, and the item has no question; anything else waits for John
+    as before. The bookkeeper agent itself never writes to the books."""
+    from app.services import reconciliation as rc
+
+    folder = _folder(db)
+    if folder is None or not folder.is_dir():
+        return {"finished": []}
+    review = folder / TO_REVIEW
+    finished = []
+    for path in sorted(review.glob("*.json")) if review.is_dir() else []:
+        try:
+            data = _read(path)
+        except HTTPException:
+            continue
+        changed = False
+        for item in data.get("items") or []:
+            if not isinstance(item, dict) or item.get("kind") != "reconciliation":
+                continue
+            if item.get("entered") or item.get("dismissed") or item.get("questions"):
+                continue
+            got = _resolve_reconciliation(db, item)
+            if got["problems"] or not got["matched"] or abs(got["difference"]) > 0.005:
+                continue
+            try:
+                recon = _start_ticked(db, got)
+                done = rc.complete(db, recon)
+                db.commit()
+            except HTTPException:
+                db.rollback()
+                continue
+            item["entered"] = {
+                "type": "reconciliation",
+                "id": recon.id,
+                "on": date.today().isoformat(),
+                "finished": True,
+            }
+            changed = True
+            finished.append(
+                {
+                    "account": got.get("account") or item.get("account"),
+                    "statement_date": got["statement_date"],
+                    "closing_balance": got["closing_balance"],
+                    "reconciliation_id": recon.id,
+                    "cleared_count": done["cleared_count"],
+                }
+            )
+        if changed:
+            _write(path, data)
+            _settle(folder, path, data)
+    return {"finished": finished}
 
 
 # ----------------------------------------------------------------------------

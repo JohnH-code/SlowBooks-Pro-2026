@@ -18,6 +18,10 @@ const BookkeeperInbox = {
     KIND: { bill: 'Bill', expense: 'Cheque / card charge', bill_payment: 'Bill payment' },
 
     async render() {
+        // A reconciliation that balances (every line matched, $0.00, no
+        // question) is signed off by Slowbooks as the inbox opens.
+        const done = await API.post('/bookkeeper/inbox/finish-balanced', {}).catch(() => ({ finished: [] }));
+        const finished = (done && done.finished) || [];
         const [box, accounts, vendors] = await Promise.all([
             API.get('/bookkeeper/inbox'),
             API.get('/accounts?active_only=true').catch(() => []),
@@ -28,6 +32,13 @@ const BookkeeperInbox = {
         this._vendors = vendors;
         let html = `<div class="page-header"><h2>Bookkeeper Inbox</h2>
             ${this._ready().length ? `<button class="btn btn-primary" data-write onclick="BookkeeperInbox.enterReady()">Enter all ready (${this._ready().length})</button>` : ''}</div>`;
+        if (finished.length) {
+            html += `<div class="card" style="margin-bottom:16px; border-left:4px solid var(--success, #2e7d32);">
+                ${finished.map(r => `<div>Reconciled &#10003; <strong>${escapeHtml(r.account || '')}</strong> through ${escapeHtml(formatDate(r.statement_date))},
+                    ending balance ${formatCurrency(r.closing_balance)} (${r.cleared_count} cleared)</div>`).join('')}
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Every line on the statement matched and it came to $0.00, so it was signed off. The report is under Banking, Reconcile.</div></div>`;
+            toast(`Reconciled: ${finished.map(r => r.account).join(', ')}`);
+        }
         if (!box.folder) {
             return html + `<div class="empty-state"><p>No bookkeeper folder is set for this company.</p>
                 <p>Set it in <a href="#/settings">Settings</a>, Company: <em>Bookkeeper folder</em>.</p></div>`;

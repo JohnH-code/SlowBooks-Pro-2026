@@ -489,3 +489,61 @@ def test_one_bank_line_matches_several_entries_in_the_books(
     assert sorted(m["amount"] for m in transfer) == [-100019.90, -100000.00]
     r = client.post("/api/bookkeeper/inbox/rbc.json/1/reconcile")
     assert r.status_code == 200, r.text
+
+
+def test_a_reconciliation_that_balances_is_signed_off_when_the_inbox_opens(
+    client, seed_accounts, folder, TestSession
+):
+    """John, 6 Dec 2026: sign off the reconciliation automatically if it
+    reconciles. Only every line matched, $0.00, and no question."""
+    from app.models.banking import Reconciliation
+
+    vid = _vendor(client, "Royal Bank")
+    _spend(client, seed_accounts, vid, "2026-11-30", 38.00)
+    lines = [
+        {"date": "2026-11-02", "description": "PAY-FILE FEES", "amount": "-2.00"},
+        {"date": "2026-11-02", "description": "Monthly fee", "amount": "-6.00"},
+        {"date": "2026-11-05", "description": "Activity fee", "amount": "-30.00"},
+    ]
+    base = {
+        "kind": "reconciliation",
+        "account": "Checking",
+        "statement_date": "2026-11-30",
+        "opening_balance": "0.00",
+        "closing_balance": "-38.00",
+        "lines": lines,
+    }
+    # a question holds it back, and so does not balancing
+    _drop(folder, "asked.json", [dict(base, id="1", questions=["Is this right?"])])
+    _drop(
+        folder,
+        "short.json",
+        [
+            dict(
+                base,
+                id="1",
+                closing_balance="-40.00",
+                lines=lines
+                + [
+                    {"date": "2026-11-20", "description": "Wire fee", "amount": "-2.00"}
+                ],
+            )
+        ],
+    )
+    got = client.post("/api/bookkeeper/inbox/finish-balanced").json()
+    assert got["finished"] == []
+    (folder / "To review" / "asked.json").unlink()
+    (folder / "To review" / "short.json").unlink()
+    _drop(folder, "rbc.json", [dict(base, id="1")])
+    got = client.post("/api/bookkeeper/inbox/finish-balanced").json()
+    (r,) = got["finished"]
+    assert r["account"] == "Checking" and r["cleared_count"] == 1
+    with TestSession() as db:
+        assert (
+            db.get(Reconciliation, r["reconciliation_id"]).status.value == "completed"
+        )
+    # filed, and not done twice
+    assert not (folder / "To review" / "rbc.json").exists()
+    assert client.post("/api/bookkeeper/inbox/finish-balanced").json()["finished"] == []
+    js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
+    assert "/bookkeeper/inbox/finish-balanced" in js and "Reconciled &#10003;" in js
