@@ -185,7 +185,13 @@ def test_a_saved_rack_is_drawn_in_its_order(browser, company):
         assert rack["enter_expense"]["keys"] == "Alt+E"
         assert rack["new_estimate"]["keys"] is None
         _names_in_group(
-            page, ["Reports", "Enter Bill", "Enter Expense", "New Journal Entry"]
+            page,
+            [
+                "Reports",
+                "Enter Bills",
+                "Enter Expense",
+                "New Journal Entry",
+            ],  # John's build: Enter Bills, the Vendors menu's screen
         )
         # a new document's button opens its form
         page.click("#fast-rack [data-rack-id='enter_bill']")
@@ -262,14 +268,16 @@ def test_every_name_fits_and_every_page_is_offered_and_every_form_opens(
 
 
 def _editor(page):
-    return page.evaluate("""() => ({
+    return page.evaluate(
+        """() => ({
             rows: [...document.querySelectorAll('#fr-list .fr-row[data-rack-id]')].map(r => r.dataset.rackId),
             count: document.getElementById('fr-count').textContent.trim(),
             addDisabled: document.getElementById('fr-add').disabled,
             addBtnDisabled: document.getElementById('fr-add-btn').disabled,
             offered: [...document.querySelectorAll('#fr-add option')].map(o => o.value).filter(Boolean),
             groups: [...document.querySelectorAll('#fr-add optgroup')].map(g => g.label),
-        })""")
+        })"""
+    )
 
 
 def test_settings_arranges_it_and_save_draws_the_bar_at_once(browser, company):
@@ -314,8 +322,10 @@ def test_settings_arranges_it_and_save_draws_the_bar_at_once(browser, company):
         assert got["count"].startswith("8 of 8")
         assert got["addDisabled"] and got["addBtnDisabled"]
         # and no ninth, however it is asked for
-        page.evaluate("""() => { const s = document.getElementById('fr-add');
-                s.disabled = false; s.value = 'payments'; FastRack.addChosen(); }""")
+        page.evaluate(
+            """() => { const s = document.getElementById('fr-add');
+                s.disabled = false; s.value = 'payments'; FastRack.addChosen(); }"""
+        )
         assert len(_editor(page)["rows"]) == 8
         page.click("#fr-save")
         settle(page, handled)

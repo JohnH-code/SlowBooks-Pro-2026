@@ -36,7 +36,7 @@ const TopbarShortcuts = {
     // (John, 7 Dec 2026: Enter Bills as the Vendors menu's, the bills
     // screen, not a blank bill on its own).
     SAME_AS_MENU: {
-        enter_bill: { label: 'Enter Bills', kind: 'nav', target: '#/bills', page: 'bills', alt: undefined, open: undefined, write: undefined },
+        enter_bill: { label: 'Enter Bills', kind: 'nav', target: '#/bills', page: 'bills', open: undefined },
     },
 
     addToCatalog() {
