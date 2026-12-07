@@ -32,9 +32,20 @@ const TopbarShortcuts = {
         { id: 'enter_cheques', label: 'Enter Cheques', kind: 'nav', target: '#/expenses', page: 'expenses' },
     ],
 
+    // The rack's own buttons that open what the menu bar opens instead
+    // (John, 7 Dec 2026: Enter Bills as the Vendors menu's, the bills
+    // screen, not a blank bill on its own).
+    SAME_AS_MENU: {
+        enter_bill: { label: 'Enter Bills', kind: 'nav', target: '#/bills', page: 'bills', alt: undefined, open: undefined, write: undefined },
+    },
+
     addToCatalog() {
         if (typeof FastRack === 'undefined') return;
         TopbarShortcuts.ADD.forEach(item => { if (!FastRack.byId(item.id)) FastRack.CATALOG.push(item); });
+        Object.entries(TopbarShortcuts.SAME_AS_MENU).forEach(([id, change]) => {
+            const item = FastRack.byId(id);
+            if (item) Object.assign(item, change);
+        });
     },
 
     // The old choice ("write_cheques,make_deposits,…") as the rack's ids,

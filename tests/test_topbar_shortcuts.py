@@ -63,3 +63,9 @@ def test_write_cheques_opens_what_the_banking_menu_opens():
     menubar = (ROOT / "app/static/js/menubar.js").read_text(encoding="utf-8")
     assert "['Write Cheques', '#/expenses']" in menubar
     assert "id: 'write_cheques', label: 'Write Cheques', kind: 'nav', target: '#/expenses'" in JS
+
+
+def test_enter_bills_opens_what_the_vendors_menu_opens():
+    menubar = (ROOT / "app/static/js/menubar.js").read_text(encoding="utf-8")
+    assert "['Enter Bills', '#/bills']" in menubar
+    assert "enter_bill: { label: 'Enter Bills', kind: 'nav', target: '#/bills'" in JS
