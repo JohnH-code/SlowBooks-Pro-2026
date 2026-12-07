@@ -54,3 +54,18 @@ def test_every_shortcut_opens_a_page_or_form_that_exists():
 def test_the_page_loads_it_after_the_app():
     index = (ROOT / "index.html").read_text(encoding="utf-8")
     assert index.index("topbar_shortcuts.js") > index.index('src="/static/js/app.js"')
+
+
+def test_the_company_choice_is_drawn_by_the_fast_rack():
+    """Since 2.32.0 the bar's buttons are the Fast Rack (#912), which drew
+    over the company's Top Bar choice (John, 6 Dec 2026: "the Top Bar does
+    not match the choices in Settings"). The choice now feeds the rack."""
+    from pathlib import Path
+
+    js = (
+        Path(__file__).resolve().parents[1] / "app/static/js/topbar_shortcuts.js"
+    ).read_text()
+    assert "rack.saved = function" in js and "TopbarShortcuts._company" in js
+    assert "rack.render()" in js
+    for added in ("'write_cheques'", "'pay_bills'", "'bookkeeper'", "'enter_cheques'"):
+        assert added in js

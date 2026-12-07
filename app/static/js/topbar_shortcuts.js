@@ -60,43 +60,59 @@ const TopbarShortcuts = {
         if (obj && typeof obj[method] === 'function') obj[method]();
     },
 
-    // The bar: the chosen buttons after Home, then the separator before Search.
+    // Since 2.32.0 the bar's buttons are the Fast Rack (#912, fast_rack.js),
+    // chosen per sign-in. A company that has chosen its Top Bar here gets
+    // that instead: Home, then its choice, drawn by the Fast Rack (so the
+    // bar folds into More and keeps its look). The rack's own ids where it
+    // has the same button; the ones only John's build has are added to its
+    // catalog.
+    RACK_ID: {
+        make_deposits: 'deposits',
+        enter_bills: 'enter_bill',
+        bill_entry: 'bill_entry',
+    },
+    _ADD: [
+        { id: 'write_cheques', label: 'Write Cheques', kind: 'action', target: 'ExpensesPage.showForm', open: () => ExpensesPage.showForm(), write: true },
+        { id: 'pay_bills', label: 'Pay Bills', kind: 'action', target: 'BillsPage.showPayForm', open: () => BillsPage.showPayForm(), write: true },
+        { id: 'bookkeeper', label: 'Bookkeeper Inbox', kind: 'nav', target: '#/bookkeeper', page: 'bookkeeper' },
+        { id: 'enter_cheques', label: 'Enter Cheques', kind: 'nav', target: '#/expenses', page: 'expenses' },
+    ],
+
+    _rack() { return typeof FastRack !== 'undefined' ? FastRack : null; },
+
+    _ensureCatalog() {
+        const rack = TopbarShortcuts._rack();
+        if (!rack || TopbarShortcuts._added) return;
+        TopbarShortcuts._ADD.forEach(item => { if (!rack.byId(item.id)) rack.CATALOG.push(item); });
+        TopbarShortcuts._added = true;
+        // the company's choice, when it has one, ahead of the sign-in's
+        const own = rack.saved;
+        rack.saved = function () {
+            const ids = TopbarShortcuts._company;
+            if (!ids) return own.apply(this, arguments);
+            const out = ['home'];
+            ids.forEach(id => {
+                const r = TopbarShortcuts.RACK_ID[id] || id;
+                if (rack.byId(r) && !out.includes(r)) out.push(r);
+            });
+            return out;
+        };
+    },
+
+    // The bar: Home and the chosen buttons (null: the sign-in's own rack).
     apply(ids) {
-        const bar = document.getElementById('topbar');
-        const home = bar && bar.querySelector('.tb-btn[data-nav="#/"]');
-        if (!home) return;
-        // the old shortcuts (and the separator that set Reports apart)
-        let n = home.nextElementSibling;
-        while (n && n.id !== 'global-search') {
-            const next = n.nextElementSibling;
-            if (n.classList.contains('tb-btn') || n.classList.contains('tb-sep')) n.remove();
-            n = next;
-        }
-        const frag = document.createDocumentFragment();
-        ids.forEach(id => {
-            const [label, how] = TopbarShortcuts.ALL[id];
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'tb-btn';
-            b.dataset.shortcut = id;
-            if (how.startsWith('#/')) b.dataset.nav = how; else b.dataset.action = how;
-            b.textContent = label;
-            b.addEventListener('click', () => TopbarShortcuts._run(how));
-            frag.appendChild(b);
-        });
-        const sep = document.createElement('div');
-        sep.className = 'tb-sep';
-        frag.appendChild(sep);
-        home.after(frag);
-        if (window.SlowbooksTopbar && SlowbooksTopbar.fit) SlowbooksTopbar.fit();
+        TopbarShortcuts._ensureCatalog();
+        TopbarShortcuts._company = ids;
+        const rack = TopbarShortcuts._rack();
+        if (rack) rack.render();
     },
 
     async load() {
         try {
             const s = await API.get('/settings');
             TopbarShortcuts._ids = TopbarShortcuts.parse(s.topbar_shortcuts);
-            // not chosen: Slowbooks' own bar stays as the page drew it
-            if (s.topbar_shortcuts) TopbarShortcuts.apply(TopbarShortcuts._ids);
+            // not chosen: the sign-in's own Fast Rack
+            TopbarShortcuts.apply(s.topbar_shortcuts ? TopbarShortcuts._ids : null);
         } catch (e) { /* not signed in yet: the next load tries again */ }
     },
 
