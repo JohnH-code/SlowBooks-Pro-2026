@@ -161,8 +161,26 @@ def _open_at(browser, client, page_hash, width=1280, height=800):
     page.evaluate(
         "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
     )
+    _first_page(page)
     settle(page, handled)
     return page, handled
+
+
+def _first_page(page):
+    """The app's own first page drawn. App.init draws it once its settings
+    are read, which can be after the document has loaded; a test that
+    opens a form before then has it closed by that page landing. As
+    _visit does: wait for the first move to start (App._navSeq counts
+    them), then for the move in charge (App._navRun) to finish, following
+    any move that took over while it ran."""
+    page.wait_for_function("() => window.App && App._navSeq > 0")
+    page.evaluate("""async () => {
+        let run;
+        while (run !== App._navRun) {
+            run = App._navRun;
+            try { await run; } catch (e) { /* the page says so itself */ }
+        }
+    }""")
 
 
 def _type_to_pick(page, box, typed, name):
@@ -466,6 +484,9 @@ def test_a_subtotal_cell_opens_the_class_and_back_from_its_drill_down_returns_to
             f"#report-content tbody tr:has-text('Net Income') td[data-col='{framing}'] a"
         ).click()
         page.wait_for_function(f"({TITLE})() === 'Profit & Loss — Framing'")
+        # the title is set before the class P&L's second fetch; its body,
+        # with the exports, is drawn after it
+        page.wait_for_selector("#class-pl-body table")
         class_pl = _hash(page)
         assert _query(class_pl)["class_id"] == str(divisions["Framing"])
         assert _history(page) == length + 1
@@ -592,9 +613,10 @@ def test_the_unclassified_card_is_the_uncategorized_column_of_the_grid(
             f"#/reports/profit-loss-unclassified?start_date={SEPT[0]}&end_date={SEPT[1]}",
         )
         page.wait_for_function(f"({TITLE})() === 'Profit & Loss — Uncategorized'")
-        assert _hash(page) == (
-            f"#/reports/profit-loss-class?class_id={divisions['Uncategorized']}&start_date={SEPT[0]}&end_date={SEPT[1]}"
-        )
+        # the title is set before the address is replaced, so wait for the address itself
+        wanted = f"#/reports/profit-loss-class?class_id={divisions['Uncategorized']}&start_date={SEPT[0]}&end_date={SEPT[1]}"
+        page.wait_for_function("(h) => location.hash === h", arg=wanted)
+        assert _hash(page) == wanted
     finally:
         page.close()
 

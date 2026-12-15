@@ -679,7 +679,7 @@ const SettingsPage = {
                 <div class="settings-section" data-group="sales" role="group" aria-labelledby="settings-h-invoice-defaults">
                     <div class="settings-h-row"><h3 id="settings-h-invoice-defaults">${T('Invoice')} Defaults</h3>${hintList(`${T('Invoice')} Defaults`, [
                         { name: 'New lines and items are taxable', id: 'new-lines-taxable-help', text: `For a company that charges no sales tax. A line still takes its item's own setting, you can tick Tax on any line, and a tax-exempt ${T('customer')} is never charged.` },
-                        { name: 'Refuse a sale of more than is on hand', id: 'inventory-refuse-oversell-help', text: `Off, an ${T('invoice')} or sales receipt that sells more of a stock item than is on hand is saved and the form says so; the count goes below zero until the receiving bill is entered. On, the sale is refused, naming the item and how many short.` },
+                        { name: 'Refuse a sale of more than is on hand', id: 'inventory-refuse-oversell-help', text: `Off, ${Terms.text('an invoice or sales receipt')} that sells more of a stock item than is on hand is saved and the form says so; the count goes below zero until the receiving bill is entered. On, the sale is refused, naming the item and how many short.` },
                         { name: 'PDF Paper Size', id: 'pdf-paper-size-help', text: 'Checks, mailing labels and the IRS forms print on Letter whatever this says: they are measured for that stock.' },
                     ])}</div>
                     <div class="form-grid">
@@ -1164,7 +1164,7 @@ const SettingsPage = {
 
                 <div class="settings-section" data-group="sales" id="settings-collections" role="group" aria-labelledby="settings-h-collections">
                     <div class="settings-h-row"><h3 id="settings-h-collections">Collections</h3>${hintList('Collections', [
-                        { id: 'settings-collections-help', text: `Reminders go to a customer's email when an ${T('invoice')} is coming due or is overdue. Run them from the <a href="#/collections">Collections</a> page, or let SlowBooks Pro send them for you.` },
+                        { id: 'settings-collections-help', text: `Reminders go to ${Terms.text("a customer's email when an invoice")} is coming due or is overdue. Run them from the <a href="#/collections">Collections</a> page, or let SlowBooks Pro send them for you.` },
                         { name: 'Send reminders automatically', id: 'invoice-reminders-auto-help', text: 'Once a day, when SlowBooks Pro is opened. Needs email set up.' },
                         { name: `Remind about a sub-${T('customer').toLowerCase()} billed with its parent`, id: 'invoice-reminders-billed-sub-to-help', text: 'A tenant billed with its property, say. Whoever is written to must have an email and not be opted out.' },
                         { name: 'Reminder rules', id: 'reminder-rules-help', text: `Days from due: negative is before the due date, 0 is the day, positive is after. Each ${T('invoice')} gets one email per run: the latest rule it has reached. On or before the due date, "0 days overdue" is written as due today (or tomorrow, or in so many days).
@@ -1285,11 +1285,11 @@ const SettingsPage = {
 
                 <div class="settings-section" data-group="lists" role="group" aria-labelledby="settings-h-cost-types">
                     <div class="settings-h-row"><h3 id="settings-h-cost-types">Cost Types</h3>${hintList('Cost Types', [
-                        { id: 'settings-cost-types-help', text: `How job costs roll up: labor, material, subcontract, equipment, other — add your own
+                        { id: 'settings-cost-types-help', text: Terms.text(`How job costs roll up: labor, material, subcontract, equipment, other — add your own
                         (permits, bonding, warranty…). A labor-type carries a burden % (employer taxes, benefits,
                         insurance) posted as its own line. The cost account is where a job-cost line lands when its
                         code has none; the offset accounts are the credit side of job cost entries (payroll clearing,
-                        applied equipment, applied overhead).` },
+                        applied equipment, applied overhead).`) },
                     ])}</div>
                     <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;" data-write>
                         <input type="text" id="new-ct-code" placeholder="Code (e.g. permits)" style="width:150px;">
@@ -1439,10 +1439,16 @@ const SettingsPage = {
                     <div class="settings-h-row"><h3 id="settings-h-backup-restore">Backup / Restore</h3>${hintList('Backup / Restore', [
                         { id: 'settings-backups-help', text: `Backups of this company only, named for it. Restore replaces everything in this
                         company with the backup; a safety backup of the books as they are is taken first,
-                        so a restore can be undone by restoring that one.` },
+                        so a restore can be undone by restoring that one. Restore from a file takes a backup made on another
+                        computer, or downloaded earlier: it joins this list, then restores the same way. It is offered
+                        for a company kept in a SlowBooks Pro company file, not for one on PostgreSQL.` },
                     ])}</div>
                     <div style="display:flex; gap:8px; margin-bottom:12px;" data-admin data-write>
                         <button type="button" class="btn btn-primary" onclick="SettingsPage.createBackup()">Create Backup</button>
+                        <button type="button" class="btn btn-secondary" id="restore-file-btn"
+                            onclick="document.getElementById('restore-file-input').click()">Restore from a file…</button>
+                        <input type="file" id="restore-file-input" name="restore_file" accept=".db" hidden
+                            aria-label="Backup file to restore from" onchange="SettingsPage.restoreFromFile(this)">
                     </div>
                     <div class="hidden" data-admin-note style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">Backups are made, downloaded and restored by an administrator.</div>
                     <div id="backup-list"></div>
@@ -1506,6 +1512,7 @@ const SettingsPage = {
                         A token whose name starts with "AI assistant" stops working
                         when the administrator who made it is no longer one here.` },
                     ])}</div>
+                    <p id="api-token-company" style="font-size:11px; color:var(--text-muted); margin:0 0 10px;">A token works in this company only.</p>
                     <div id="api-token-reveal" style="display:none; margin-bottom:12px; padding:10px; border:1px solid var(--qb-gold); border-radius:4px; background:rgba(224,158,36,0.08); font-size:12px;">
                         <strong>Copy this token now — it will never be shown again:</strong>
                         <div style="display:flex; align-items:center; gap:8px; margin-top:6px;">
@@ -1823,6 +1830,10 @@ const SettingsPage = {
             return; // non-admin or pre-upgrade server: section stays hidden
         }
         SettingsPage._companyFile = st;
+        // Restore from a file takes a SlowBooks Pro company file (#1312): a
+        // company on PostgreSQL is restored with the database's own tools
+        const fromFile = document.getElementById('restore-file-btn');
+        if (fromFile && st.engine === 'postgresql') fromFile.style.display = 'none';
         const status = $('#company-file-status');
         const actions = $('#company-file-actions');
         actions.innerHTML = '';
@@ -1838,7 +1849,7 @@ const SettingsPage = {
             else if (ring) {
                 const who = ring.admins.length ? ring.admins.map(escapeHtml).join(', ') : 'nobody yet';
                 keyWords = `An administrator's sign-in unlocks it (${who}${ring.stale.length ? `; ${ring.stale.map(escapeHtml).join(', ')} at their next sign-in` : ''}), `
-                    + `and so does the recovery key${ring.recovery_made_at ? ` made ${SettingsPage._when(ring.recovery_made_at)}` : ''}. `
+                    + `and so does the recovery key${ring.recovery_made_at ? ` made ${SettingsPage._when(ring.recovery_made_at)}` : (ring.recovery_from_backup ? ' the backup was opened with' : '')}. `
                     + 'Keep the recovery key where the backups are not: it opens the file, and every backup of it, if every administrator\'s password is lost.';
             } else keyWords = 'The key comes from the launcher.';
             // backups made before Turn on stay plain SQLite in the same list
@@ -2136,6 +2147,7 @@ const SettingsPage = {
         try {
             const status = await API.get('/auth/status');
             if (!status.user || status.user.role !== 'admin') return;
+            SettingsPage._showTokenCompany(status);
             const tokens = await API.get('/tokens');
             if (!tokens.length) {
                 $('#api-token-list').innerHTML =
@@ -2164,6 +2176,26 @@ const SettingsPage = {
                 <tbody>${rows}</tbody></table></div>`;
             SettingsPage._showSection(section, true);
         } catch (e) { /* non-admin or pre-upgrade server: section stays hidden */ }
+    },
+
+    // A token belongs to the company it was made in (#1296): the section says
+    // so, and on a server that serves several companies (/api/auth/status
+    // lists them only then) gives the exact company header a program sends
+    // for this one. The desktop app, a one-company server and PostgreSQL
+    // (no file) get the sentence alone: there the header is not honored.
+    async _showTokenCompany(status) {
+        const el = $('#api-token-company');
+        if (!el) return;
+        let file = '';
+        if (status && Array.isArray(status.companies) && status.companies.length > 1) {
+            try {
+                const me = await API.get('/whoami');
+                file = String((me && me.company_file) || '');
+            } catch (e) { /* the sentence alone */ }
+        }
+        el.innerHTML = file
+            ? `A token works in this company only. When this server keeps more than one company, a program names this company on every request with the header <code>X-SlowBooks-Company: ${escapeHtml(file)}</code>; a token sent without it, or with another company's file, is refused.`
+            : 'A token works in this company only.';
     },
 
     // Payroll and imports are a bookkeeper token's only (#755): the boxes
@@ -3571,7 +3603,9 @@ const SettingsPage = {
                         ? ' <span style="font-size:10px; color:var(--text-muted);">(taken before a restore)</span>' : ''}${b.encrypted === false && SettingsPage._companyFile && SettingsPage._companyFile.encrypted
                         ? ' <span style="font-size:10px; color:var(--danger);">(plain SQLite, made before encryption: readable with no key)</span>' : ''}</td>
                     <td>${(b.file_size / 1024).toFixed(1)} KB</td>
-                    <td>${escapeHtml(SettingsPage._when(b.created_at))}</td>
+                    <td>${b.created_at ? escapeHtml(SettingsPage._when(b.created_at))
+                        : b.name_clock_time ? `${escapeHtml(SettingsPage._clockTime(b.name_clock_time))} <span style="font-size:10px; color:var(--text-muted);">(${SettingsPage.NAME_CLOCK_NOTE})</span>`
+                        : 'Not known'}</td>
                     <td class="actions">
                         ${SettingsPage._isAdmin() ? `<a href="/api/backups/download/${encodeURIComponent(b.filename)}" class="btn btn-sm btn-secondary" data-admin download>Download</a>` : ''}
                         <button type="button" class="btn btn-sm btn-secondary" data-admin data-write data-filename="${escapeHtml(b.filename)}"
@@ -3644,6 +3678,19 @@ const SettingsPage = {
         await SettingsPage.loadLegacyFiles();
     },
 
+    // A backup with no record in these books is known only by the clock
+    // time in its name, written by the computer that made it in a time
+    // zone nothing records: shown as written, never as a moment (NEW-283).
+    NAME_CLOCK_NOTE: 'by the clock of the computer that made it',
+    _clockTime(written) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(written || ''));
+        if (!m) return String(written || '');
+        const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+        return d.toLocaleString('en-US', {
+            timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+        });
+    },
+
     // Date and time: a company often has several backups on one day.
     _when(iso) {
         if (!iso) return '';
@@ -3653,11 +3700,56 @@ const SettingsPage = {
         });
     },
 
+    // Restore from a file (#1312): a backup made on another computer, or
+    // downloaded earlier, is sent to the server, which checks it and keeps
+    // it in this company's list under a name of its own; the restore is then
+    // the same one as for any backup in the list. The file input is the
+    // system's own Open dialog in the desktop window too.
+    RESTORE_FILE_MAX: 1024 * 1024 * 1024,
+
+    async restoreFromFile(input) {
+        const file = input && input.files && input.files[0];
+        if (input) input.value = '';
+        if (!file) return;
+        if (file.size > SettingsPage.RESTORE_FILE_MAX) {
+            toast('This file is larger than 1 GB, more than any company backup. Nothing was changed.', 'error');
+            return;
+        }
+        const btn = document.getElementById('restore-file-btn');
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(`/api/backups/restore/upload?filename=${encodeURIComponent(file.name)}`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: file,
+            });
+            if (!res.ok) throw new Error(await API.responseError(res, 'The file could not be used'));
+            const result = await res.json();
+            await SettingsPage.loadBackups();
+            if (result.checked === false) {
+                // an encrypted file needs its recovery key before it can be read
+                toast(`${result.filename} could be a backup encrypted under another key, or not a backup at all. The restore asks for its recovery key and checks it then.`);
+            }
+            SettingsPage.confirmRestore(result.filename);
+        } catch (err) {
+            toast(err.message, 'error');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    },
+
     // Restore had an endpoint and no button (explore 2.17.3, macbase1 F25).
     // It replaces the whole company, so it asks plainly and needs a tick.
     async confirmRestore(filename) {
         const b = (SettingsPage._backups || []).find(x => x.filename === filename) || { filename };
-        const when = b.created_at ? SettingsPage._when(b.created_at) : 'when it was made';
+        // when the backup was made, from its record in these books. With no
+        // record, only the clock time its name carries is known, in a time
+        // zone nothing records: it is shown as written, and the tick names
+        // no time. Never the time the file arrived (NEW-283).
+        const when = b.created_at ? SettingsPage._when(b.created_at) : '';
+        const written = !when && b.name_clock_time
+            ? `its name says ${SettingsPage._clockTime(b.name_clock_time)}, ${SettingsPage.NAME_CLOCK_NOTE}` : '';
         // The company as it is now. The shell's copy of the settings is read
         // when the window opens, so after a rename this named the company by
         // its old name (2.18.0 gate, skytech N4).
@@ -3671,14 +3763,16 @@ const SettingsPage = {
             <form id="restore-form" onsubmit="SettingsPage.restoreBackup(event)">
                 <input type="hidden" name="filename" value="${escapeHtml(filename)}">
                 <p style="margin:0 0 8px;"><strong>This replaces everything in ${escapeHtml(company)} with the books
-                    as they were in ${escapeHtml(filename)} (${escapeHtml(when)}).</strong></p>
-                <p style="margin:0 0 8px;">Anything entered or changed since then (${T('invoices')}, payments, bills,
+                    as they were in ${escapeHtml(filename)} (${when ? escapeHtml(when) : written ? escapeHtml(written) : 'when it was made is not known'}).</strong></p>
+                <p style="margin:0 0 8px;">Anything entered or changed since ${when ? 'then' : 'the backup was made'} (${T('invoices')}, payments, bills,
                     settings, users) is replaced. A safety backup of the books as they are now is taken first;
                     restore that one to undo this.</p>
                 <label style="display:flex; gap:6px; align-items:flex-start; font-weight:normal;">
                     <input type="checkbox" name="understood" required
                         onchange="this.form.querySelector('button[type=submit]').disabled = !this.checked">
-                    <span>I understand that everything since ${escapeHtml(when)} will be replaced.</span></label>
+                    <span>${when
+                        ? `I understand that everything since ${escapeHtml(when)} will be replaced.`
+                        : 'I understand that everything since this backup was made will be replaced.'}</span></label>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-danger" disabled>Replace my books with this backup</button>
@@ -3730,7 +3824,7 @@ const SettingsPage = {
             }
             closeModal();
             SettingsPage._leaving = true;  // the books were replaced; nothing here to keep
-            toast(`Restored from ${filename}. The books as they were are kept in ${result.safety_backup}. Reloading…`);
+            toast(`Restored from ${filename}. The books as they were are kept in ${result.safety_backup}. A restore signs everyone out: sign in again. Reloading…`);
             setTimeout(() => location.reload(), 1500);
         } catch (err) {
             toast(err.message, 'error');
@@ -3845,7 +3939,7 @@ const SettingsPage = {
                 ...against,
                 subject_template: form.elements.subject_template.value,
                 body_template: form.elements.body_template.value,
-            });
+            }, { readOnly: true });
             // A blank where the author expected content is the one outcome
             // that explains nothing. The server reports what resolved to
             // nothing; say so next to the preview rather than leaving them
@@ -4793,7 +4887,7 @@ const SettingsPage = {
         sel.innerHTML = '<option value="" selected disabled>Loading models…</option>';
         note.textContent = '';
         try {
-            const res = await API.post('/analytics/ai-models', SettingsPage._modelsRequest(provider));
+            const res = await API.post('/analytics/ai-models', SettingsPage._modelsRequest(provider), { readOnly: true });
             if (res.provider !== provider) return; // the provider changed under the request
             SettingsPage._aiModels[provider] = res.models || [];
             SettingsPage._modelsEmptyText[provider] = res.models.length ? '' : 'No models listed — type a model ID';
@@ -4976,7 +5070,7 @@ const SettingsPage = {
             }
             testRes.textContent = 'Testing…';
             try {
-                const res = await API.post('/analytics/ai-config/test', {});
+                const res = await API.post('/analytics/ai-config/test', {}, { readOnly: true });
                 testRes.textContent = `✓ ${res.provider_label} replied: "${res.reply}"`;
                 testRes.classList.add('ai-test-ok');
             } catch (err) {
@@ -5850,7 +5944,7 @@ SettingsPage.loadCostTypes = async function () {
                 <td><input class="ct-name" value="${escapeHtml(t.name)}" style="width:130px"></td>
                 <td style="text-align:center"><input type="checkbox" class="ct-labor" ${t.is_labor ? 'checked' : ''}></td>
                 <td><input type="number" step="0.01" class="ct-burden" value="${t.burden_pct ?? ''}" style="width:70px" placeholder="%" aria-label="Flat burden percent, ${escapeHtml(t.code)}"></td>
-                <td>${t.is_labor ? `<select class="ct-burden-method" aria-label="Burden method, ${escapeHtml(t.code)}" title="Flat: the % above posts with each time entry. Payroll: the pay run distributes actual employer taxes + job-routed benefit codes by hours — only for stubs built from time entries (Use approved time entries on the pay run); hours typed on a stub leave that employee's burden in the pool.">
+                <td>${t.is_labor ? `<select class="ct-burden-method" aria-label="Burden method, ${escapeHtml(t.code)}" title="${Terms.text("Flat: the % above posts with each time entry. Payroll: the pay run distributes actual employer taxes + job-routed benefit codes by hours — only for stubs built from time entries (Use approved time entries on the pay run); hours typed on a stub leave that employee's burden in the pool.")}">
                     <option value="flat" ${t.burden_method !== 'payroll' ? 'selected' : ''}>Flat %</option>
                     <option value="payroll" ${t.burden_method === 'payroll' ? 'selected' : ''}>Actual payroll</option>
                 </select>` : '—'}</td>
@@ -5916,7 +6010,7 @@ SettingsPage.setupOffsets = async function () {
     try {
         await API.post('/cost-types/setup-offsets', {});
         SettingsPage._accountsCache = null;
-        toast('Offset accounts ready — job cost entries and time postings can post');
+        toast(Terms.text('Offset accounts ready — job cost entries and time postings can post'));
         SettingsPage.loadCostTypes();
     } catch (err) { toast(err.message, 'error'); }
 };

@@ -138,8 +138,8 @@ schtasks /End /TN SlowBooksProServer
 schtasks /Run /TN SlowBooksProServer
 ```
 
-A setting for the server (`SLOWBOOKS_UPDATE_CHECK=0`,
-`COMPANY_FILE_ENCRYPTION_SECRET`) goes in `C:\ProgramData\SlowBooksPro\.env`,
+A setting for the server (`COMPANY_FILE_ENCRYPTION_SECRET`,
+`SLOWBOOKS_DB_POOL_SIZE`) goes in `C:\ProgramData\SlowBooksPro\.env`,
 then stop and start the task; a per-user environment variable never reaches
 the SYSTEM task.
 
@@ -347,6 +347,18 @@ demand only. Copy them off the machine together with
 `C:\ProgramData\SlowBooksPro\.env`, which holds the keys the restored company
 needs, and with the recovery key of any encrypted company.
 
+Put a company back with **Settings → Backups → Backup / Restore → Restore**
+rather than by copying a file over it: a restore there signs everyone out of
+that company, so people sign in again against the users the backup holds. A
+file copied back by hand keeps the sign-ins made before. A backup from
+somewhere else (another computer, a download) goes in with **Restore from a
+file…** in the same place: an administrator's browser sends the file, up to
+1 GB, it is checked and added to the company's list of backups, and the
+restore then runs as for any listed backup. Behind a reverse proxy, the
+proxy's upload limit has to allow the file too (`client_max_body_size` in
+[tls-proxy-setup.md](tls-proxy-setup.md) is 50M). A backup encrypted under
+another key is checked when the restore asks for its recovery key.
+
 ## Several companies on one server
 
 One host serves every company in its list. A bookkeeper who keeps a small
@@ -375,7 +387,20 @@ and two people can work in two companies at the same time.
   up. Nobody else on the network can set up a company nobody has set up yet.
 - **API tokens** belong to the company they were made in. A token's request
   names that company with an `X-SlowBooks-Company: <file>.db` header; without
-  it, the request goes to the company the server was started for. A header
+  it, the request goes to the company the server was started for. Settings,
+  API Tokens says a token works in that company only and, while the server
+  lists more than one company, shows the exact header to send for the
+  company in use (the desktop app and a one-company server show the
+  sentence alone, since they do not honor the header). A token is looked up only in the
+  company its request is answered from, so a token sent without the header,
+  or with another company's file, is refused with a 401: "Not authenticated.
+  An API token works only in the company it was made in, and this server
+  keeps more than one company: name the company with the
+  X-SlowBooks-Company header, set to its company file as Settings, API
+  Tokens shows it. Nothing was done." A mistyped token gets the same answer,
+  word for word, so the answer never says whether a token belongs to some
+  other company, or which companies there are. A server with one company
+  still answers "Not authenticated". A header
   the server cannot honor (given twice, blank, not a company file's name, or
   a company it does not serve now) is refused with "This server does not
   serve that company for this request. Nothing was done.", never answered
@@ -435,10 +460,8 @@ whoever reaches it, and the session cookie travels unencrypted.
   the other settings, then stop and start the task. It never goes below 40.
 - The update badge appears in-app as usual: opening the app asks
   dl.slowbookspro.com for the latest version, which tells that host the
-  install's IP address and version. Set `SLOWBOOKS_UPDATE_CHECK=0` in
-  `C:\ProgramData\SlowBooksPro\.env` (the quick trial's is
-  `%LOCALAPPDATA%\SlowBooksPro\.env`) and stop and start the task to turn it
-  off.
+  install's IP address and version. The check is always on; no setting
+  turns it off.
 - `--bind <IP>` serves one interface only; `--bind 127.0.0.1` serves the host
   alone and turns Server Edition mode off (the sidebar no longer says so and
   the sign-in screen lists no companies). Keep the LAN bind and let the

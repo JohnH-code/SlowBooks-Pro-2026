@@ -1184,10 +1184,16 @@ def general_ledger(
 
     entries_by_account = {}
     chart = _chart_index(db)
-    from app.services.bank_register import source_link, voided_transaction_ids
+    from app.services.bank_register import (
+        document_name,
+        document_names,
+        source_link,
+        voided_transaction_ids,
+    )
     from app.services.edit_targets import edit_target
 
     gl_voided = voided_transaction_ids(db, {txn.id for _, txn, _ in results})
+    names = document_names(db, (txn for _, txn, _ in results))
     for tl, txn, acct in results:
         key = acct.id
         if key not in entries_by_account:
@@ -1218,6 +1224,9 @@ def general_ledger(
                 "running_balance": float(a["_running"]),
                 "source_type": txn.source_type or "journal",
                 "source_kind": txn.source_kind,
+                # an invoice row's own document (Pledge, Invoice) on a
+                # nonprofit, for the Source word; None otherwise
+                "doc_label": document_name(txn, names),
                 "class_name": class_names.get(tl.class_id or txn.class_id)
                 or uncat_name,
                 # the line opens its transaction and edits it (#689), as
@@ -3502,6 +3511,7 @@ def adjusting_entries_pdf_route(
 
 @router.get("/closing-date-exceptions")
 def closing_date_exceptions_route(
+    request: Request,
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
     tz_offset: int = Query(default=0, ge=-900, le=900),
@@ -3517,7 +3527,11 @@ def closing_date_exceptions_route(
     from app.services.closing_date_exceptions import closing_date_exceptions
 
     start_date, end_date = _range_or_year(db, start_date, end_date)
-    return closing_date_exceptions(db, start_date, end_date, tz_offset)
+    from app.routes._roles import is_admin
+
+    return closing_date_exceptions(
+        db, start_date, end_date, tz_offset, hr_rows=is_admin(request)
+    )
 
 
 @router.get("/closing-date-exceptions/csv")
@@ -3530,7 +3544,7 @@ def closing_date_exceptions_csv_route(
 ):
     from app.services.closing_date_exceptions import exceptions_csv
 
-    data = closing_date_exceptions_route(start_date, end_date, tz_offset, db)
+    data = closing_date_exceptions_route(request, start_date, end_date, tz_offset, db)
     return _csv_download(
         exceptions_csv(data, _company_name(db)),
         f"closing-date-exceptions_{data['start_date']}_{data['end_date']}.csv",
@@ -3540,6 +3554,7 @@ def closing_date_exceptions_csv_route(
 
 @router.get("/closing-date-exceptions/pdf")
 def closing_date_exceptions_pdf_route(
+    request: Request,
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
     tz_offset: int = Query(default=0, ge=-900, le=900),
@@ -3547,7 +3562,7 @@ def closing_date_exceptions_pdf_route(
 ):
     from app.services.closing_date_exceptions import exceptions_section
 
-    data = closing_date_exceptions_route(start_date, end_date, tz_offset, db)
+    data = closing_date_exceptions_route(request, start_date, end_date, tz_offset, db)
     return _pdf_response(
         [exceptions_section(data)],
         db,

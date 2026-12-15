@@ -158,6 +158,9 @@ from app.services.auth import (
     IDLE_EXPIRED_MESSAGE as _IDLE_EXPIRED_MESSAGE,
     RESTARTED_MESSAGE as _RESTARTED_MESSAGE,
     SESSION_ENDED_MESSAGE as _SESSION_ENDED_MESSAGE,
+    RESTORED_MESSAGE as _RESTORED_MESSAGE,
+    RESTORING_MESSAGE as _RESTORING_MESSAGE,
+    end_sign_in_keeping_company as _end_sign_in_keeping_company,
 )
 
 from app import __version__
@@ -202,6 +205,17 @@ _COMPANY_SERVED_HEADER = "X-SlowBooks-Company-Served"
 # another company. The sentence names nothing: no one has signed in yet.
 UNSERVED_COMPANY_REFUSAL = (
     "This server does not serve that company for this request. Nothing was done."
+)
+# A token is looked up only in the company its request names (#1296). On a
+# server that keeps several companies, a token that matches nothing there is
+# told so, and how to name the company. The sentence is the same whether the
+# secret is a mistyped one or a real token of another company: no other
+# company is searched, so the answer says nothing about any of them.
+TOKEN_COMPANY_REFUSAL = (
+    "Not authenticated. An API token works only in the company it was made "
+    "in, and this server keeps more than one company: name the company with "
+    "the X-SlowBooks-Company header, set to its company file as Settings, "
+    "API Tokens shows it. Nothing was done."
 )
 # The AI assistant connection's tokens are used by this app's own line to
 # itself, never by another program or from another computer: a copied
@@ -840,6 +854,12 @@ app = FastAPI(
         "A payment's `allocations[].discount` must be one the document's "
         "terms offer, else an administrator sends `allow_discount_override`, "
         "which the payment records.\n"
+        "- **An API token works in the company it was made in only.** On a "
+        "server that keeps more than one company, every request names that "
+        "company with `X-SlowBooks-Company: <file>.db` (the value Settings, "
+        "API Tokens shows); without it, or with another company's file, the "
+        "token is refused with a 401 that says so, the same answer a mistyped "
+        "token gets.\n"
         "- Enumerated fields are enums in this spec; read the allowed values "
         "here rather than guessing."
     ),
@@ -1539,14 +1559,20 @@ def api_token_refusal(request: Request):
             headers={_TOKEN_REFUSED_HEADER: "1"},
         )
     if token_principal is None:
+        # On a server with several companies a Bearer token that matches
+        # nothing in the company the request was answered from is told that
+        # tokens are per company (#1296). Only this company was searched,
+        # so a wrong secret and another company's token get one answer.
+        bearer = auth_header.startswith("Bearer ")
+        from app.services import served_companies as _sc
+
+        detail = (
+            TOKEN_COMPANY_REFUSAL if bearer and _sc.enabled() else "Not authenticated"
+        )
         return token_principal, JSONResponse(
             status_code=401,
-            content={"detail": "Not authenticated"},
-            headers=(
-                {_TOKEN_REFUSED_HEADER: "1"}
-                if auth_header.startswith("Bearer ")
-                else None
-            ),
+            content={"detail": detail},
+            headers={_TOKEN_REFUSED_HEADER: "1"} if bearer else None,
         )
     if (
         token_principal.get("link") or _is_link_label(token_principal.get("label"))
@@ -1625,10 +1651,26 @@ async def _require_session(request: Request, call_next):
             _check_session_user, request.session
         )
         if state == "revoked":
-            request.session.clear()
+            # the sign-in screen stays in this person's company (W-255)
+            _end_sign_in_keeping_company(request.session)
             return JSONResponse(
                 status_code=401,
                 content={"detail": _SESSION_ENDED_MESSAGE},
+            )
+        if state == "restored":
+            # A backup was restored since this sign-in: its user row is
+            # gone with the books it was made in. The sign-in screen stays
+            # in this company and says why, once (W-255).
+            _end_sign_in_keeping_company(request.session, _RESTORED_MESSAGE)
+            return JSONResponse(
+                status_code=401,
+                content={"detail": _RESTORED_MESSAGE},
+            )
+        if state == "restoring":
+            # This company's books are being replaced: wait, signed in.
+            return JSONResponse(
+                status_code=503,
+                content={"detail": _RESTORING_MESSAGE},
             )
         if state == "ok":
             role = db_role
