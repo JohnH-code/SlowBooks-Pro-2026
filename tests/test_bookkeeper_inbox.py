@@ -702,3 +702,113 @@ def test_an_item_not_carrying_the_statement_is_not_held_up_by_it(
 def test_the_review_window_refuses_to_enter_without_its_statement():
     js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
     assert "it.missing_statement" in js
+
+
+# --- A scanned receipt for an entry already in the books ("attachment") ---
+
+
+def _expense(client, seed_accounts, vid, amount=170.19, when="2026-09-18"):
+    r = client.post(
+        "/api/expenses",
+        json={
+            "date": when,
+            "vendor_id": vid,
+            "paid_from_account_id": seed_accounts["2100"].id
+            if "2100" in seed_accounts
+            else seed_accounts["1000"].id,
+            "amount": amount,
+            "lines": [{"account_id": seed_accounts["6400"].id, "amount": amount}],
+        },
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _receipt_item(eid, amount="170.19", file="Shoppers Drug Mart 2026-09-18.pdf"):
+    return {
+        "id": "1",
+        "kind": "attachment",
+        "attach_to": {"type": "expense", "transaction_id": eid},
+        "vendor": "Shoppers Drug Mart",
+        "date": "2026-09-18",
+        "amount": amount,
+        "paid_from": "American Express",
+        "file": file,
+        "questions": [],
+    }
+
+
+def test_a_receipt_is_shown_beside_its_entry_and_attached_to_it(
+    client, seed_accounts, folder, TestSession
+):
+    vid = _vendor(client, "Shoppers Drug Mart")
+    eid = _expense(client, seed_accounts, vid)
+    name = "Shoppers Drug Mart 2026-09-18.pdf"
+    _drop(folder, "Receipts 2026-12-16.json", [_receipt_item(eid)], source=(name,))
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["kind"] == "attachment" and it["problems"] == []
+    assert it["entry"]["id"] == eid
+    assert it["entry"]["amount"] == 170.19
+    assert it["entry"]["payee"] == "Shoppers Drug Mart"
+    assert it["entry"]["attachments"] == []
+    assert it["entry"]["link"]
+    r = client.post("/api/bookkeeper/inbox/Receipts 2026-12-16.json/1/attach")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"attached": [name], "entry_id": eid, "filed": True}
+    with TestSession() as s:
+        (a,) = s.query(Attachment).filter_by(entity_type="expense", entity_id=eid).all()
+        assert a.filename == name
+    # nothing on the entry changed
+    e = client.get(f"/api/expenses/{eid}").json()
+    assert e["amount"] == 170.19 and e["date"] == "2026-09-18"
+    month = folder / "Done" / date.today().strftime("%Y-%m")
+    assert sorted(p.name for p in month.iterdir()) == sorted([name, "Receipts 2026-12-16.json"])
+    kept = json.loads((month / "Receipts 2026-12-16.json").read_text())
+    assert kept["items"][0]["entered"]["type"] == "attachment"
+
+
+def test_a_receipt_that_does_not_match_its_entry_is_not_attached(
+    client, seed_accounts, folder, TestSession
+):
+    vid = _vendor(client, "Shoppers Drug Mart")
+    eid = _expense(client, seed_accounts, vid)
+    _drop(
+        folder,
+        "r.json",
+        [
+            _receipt_item(eid, amount="180.30"),
+            dict(_receipt_item(999999), id="2"),
+            dict(_receipt_item(eid, file="Not there.pdf"), id="3"),
+        ],
+        source=("Shoppers Drug Mart 2026-09-18.pdf",),
+    )
+    a, b, c = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert a["problems"] == ["The receipt is 180.30 but the entry is 170.19"]
+    assert b["problems"] == ["Entry 999999 isn't in the books"]
+    assert c["problems"] == ["Receipt not found in To review or Drop: Not there.pdf"]
+    for n in ("1", "2", "3"):
+        r = client.post(f"/api/bookkeeper/inbox/r.json/{n}/attach")
+        assert r.status_code == 400, r.text
+    with TestSession() as s:
+        assert s.query(Attachment).filter_by(entity_type="expense", entity_id=eid).count() == 0
+
+
+def test_a_receipt_already_on_its_entry_says_so(client, seed_accounts, folder):
+    vid = _vendor(client, "Shoppers Drug Mart")
+    eid = _expense(client, seed_accounts, vid)
+    name = "Shoppers Drug Mart 2026-09-18.pdf"
+    up = client.post(
+        f"/api/attachments/expense/{eid}",
+        files={"file": (name, b"%PDF-1.4 receipt", "application/pdf")},
+    )
+    assert up.status_code == 201, up.text
+    _drop(folder, "r.json", [_receipt_item(eid)], source=(name,))
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == [f"{name} is already attached to it"]
+
+
+def test_the_receipt_screen_is_there():
+    js = (JS / "bookkeeper_inbox.js").read_text(encoding="utf-8")
+    assert "/attach`" in js
+    assert "reviewAttachment(file, it)" in js
+    assert "attachment: 'Receipt'" in js

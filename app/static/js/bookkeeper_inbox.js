@@ -8,14 +8,16 @@
  * ordinary routes (a bill, a cheque or card charge, a bill payment), with
  * their checks, and the statement is attached to it. Dismiss leaves an
  * item out for good. "Enter all ready" enters, one by one, every item with
- * no question and nothing to fix.
+ * no question and nothing to fix. A scanned receipt for an entry already
+ * in the books shows beside that entry; Attach puts it on the entry and
+ * changes nothing else.
  */
 const BookkeeperInbox = {
     _files: [],
     _accounts: [],
     _vendors: [],
 
-    KIND: { bill: 'Bill', expense: 'Cheque / card charge', bill_payment: 'Bill payment' },
+    KIND: { bill: 'Bill', expense: 'Cheque / card charge', bill_payment: 'Bill payment', attachment: 'Receipt' },
 
     async render() {
         // A reconciliation that balances (every line matched, $0.00, no
@@ -93,6 +95,7 @@ const BookkeeperInbox = {
         if (it.kind === 'bill_payment') return `from ${it.paid_from || ''}`;
         if (it.kind === 'reconciliation') return it.account || '';
         if (it.kind === 'hst_return') return 'GST/HST Payable';
+        if (it.kind === 'attachment') return `on ${(it.entry && it.entry.paid_from) || it.paid_from || ''}`;
         const names = [];
         for (const ln of it.lines || []) if (!this._isTax(ln) && ln.account && !names.includes(ln.account)) names.push(ln.account);
         return names.join(', ');
@@ -100,7 +103,7 @@ const BookkeeperInbox = {
 
     // The HST on an item, or "No HST" (a payment has none to show).
     _hstOf(it) {
-        if (['bill_payment', 'reconciliation', 'hst_return'].includes(it.kind)) return '';
+        if (['bill_payment', 'reconciliation', 'hst_return', 'attachment'].includes(it.kind)) return '';
         const tax = (it.lines || []).filter(ln => this._isTax(ln)).reduce((s, ln) => s + (Number(ln.amount) || 0), 0);
         return tax ? formatCurrency(Math.round(tax * 100) / 100) : '<span style="color:var(--text-muted);">No HST</span>';
     },
@@ -110,6 +113,7 @@ const BookkeeperInbox = {
     _what(it) {
         if (it.kind === 'hst_return') return `GST/HST return ${it.start ? formatDate(it.start) : ''} to ${it.end ? formatDate(it.end) : ''}`;
         if (it.kind === 'reconciliation') return `Reconcile to ${it.statement_date ? formatDate(it.statement_date) : 'statement'}`;
+        if (it.kind === 'attachment') return `Attach receipt${it.entry && it.entry.date ? ` to the ${formatDate(it.entry.date)} entry` : ''}`;
         if (it.kind === 'bill') return `Bill ${it.number || ''}`.trim();
         if (it.kind === 'bill_payment') return `Payment of ${it.bill_number || 'bill'}`;
         const from = this._accounts.find(a => a.id === it.paid_from_id);
@@ -291,6 +295,45 @@ const BookkeeperInbox = {
         } catch (err) { toast(err.message, 'error'); }
     },
 
+    // A scanned receipt and the entry it was matched to, side by side;
+    // Attach puts the receipt on that entry (nothing on it changes).
+    reviewAttachment(file, it) {
+        this._open = { file, id: it.id, kind: it.kind };
+        const e = it.entry || {};
+        const source = ((this._files.find(f => f.file === file) || {}).source || []).filter(s => s.name === it.file);
+        const notes = [...it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`),
+            ...it.questions.map(q => `<li>${escapeHtml(q)}</li>`)].join('');
+        const row = (label, a, b) => `<tr><td>${label}</td><td>${a}</td><td>${b}</td></tr>`;
+        openModal('Review — Receipt', `
+            ${notes ? `<ul style="margin:0 0 10px; padding-left:18px;">${notes}</ul>` : ''}
+            <p style="font-size:12px;">Receipt: ${source.length ? source.map(s => this._link(file, s)).join(' &middot; ') : escapeHtml(it.file || '')}</p>
+            <div class="table-container"><table><thead><tr><th scope="col"></th><th scope="col">Receipt</th><th scope="col">Entry in the books</th></tr></thead><tbody>
+              ${row('Date', it.date ? formatDate(it.date) : '', e.date ? formatDate(e.date) : '')}
+              ${row('Vendor', escapeHtml(it.vendor || ''), escapeHtml(e.payee || ''))}
+              ${row('Amount', it.total != null ? formatCurrency(it.total) : '', e.amount != null ? formatCurrency(e.amount) : '')}
+              ${row('Paid with', escapeHtml(it.paid_from || ''), escapeHtml(e.paid_from || ''))}
+              ${row('Attached now', '', escapeHtml((e.attachments || []).join(', ') || 'nothing'))}
+            </tbody></table></div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
+              ${e.link ? `<button type="button" class="btn btn-secondary" data-link="${escapeHtml(e.link)}" onclick="closeModal(); location.hash = this.dataset.link">Open the entry</button>` : ''}
+              <button type="button" class="btn btn-primary" data-write ${it.problems.length ? 'disabled title="Fix the items above first"' : ''} onclick="BookkeeperInbox.attach()">Attach</button>
+            </div>`, { wide: true });
+        document.getElementById('modal')?.classList.add('modal--wide');
+    },
+
+    async attach() {
+        const { file, id } = this._open || {};
+        const it = this._find(file, id);
+        if (!it) return;
+        try {
+            await this._post(file, it, false);
+            closeModal();
+            toast(`Attached ${it.file || 'the receipt'} to the ${it.entry && it.entry.date ? formatDate(it.entry.date) : ''} ${it.vendor || ''} entry`);
+            App.navigate('#/bookkeeper');
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
     _link(file, s) {
         return `<a href="/api/bookkeeper/statement/${encodeURIComponent(file)}/${Number(s.n)}" target="_blank" rel="noopener">${escapeHtml(s.name)}</a>`;
     },
@@ -352,6 +395,7 @@ const BookkeeperInbox = {
         if (!it) return;
         if (it.kind === 'reconciliation') return this.reviewReconciliation(file, it);
         if (it.kind === 'hst_return') return this.reviewHst(file, it);
+        if (it.kind === 'attachment') return this.reviewAttachment(file, it);
         this._open = { file, id, kind: it.kind, bill_id: it.bill_id };
         const notes = [...it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`),
             ...it.questions.map(q => `<li>${escapeHtml(q)}</li>`)].join('');
@@ -452,6 +496,9 @@ const BookkeeperInbox = {
     },
 
     async _post(file, it, fromForm) {
+        if (it.kind === 'attachment') {
+            return API.post(`/bookkeeper/inbox/${encodeURIComponent(file)}/${encodeURIComponent(it.id)}/attach`, {});
+        }
         const [url, body] = this._payload(it, fromForm);
         const saved = await API.post(url, body);
         const type = it.kind === 'bill' ? 'bill' : (it.kind === 'expense' ? 'expense' : 'bill_payment');

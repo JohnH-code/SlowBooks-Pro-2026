@@ -23,6 +23,14 @@
 #               "method": "ach", "reference": "EFT",     (bill_payment)
 #               "attach": true,  (attach the statement; default true)
 #               "questions": ["..."]}]}
+# A scanned receipt for an entry already in the books (kind "attachment"):
+#   {"id": "1", "kind": "attachment",
+#    "attach_to": {"type": "expense", "transaction_id": 8120},
+#    "vendor": "Shoppers Drug Mart", "date": "2026-09-18", "amount": "170.19",
+#    "paid_from": "American Express", "file": "Shoppers Drug Mart 2026-09-18.pdf",
+#    "questions": []}
+# with the receipt named in the file's "source". Attach puts the receipt on
+# that entry, as the Attach File button would, and changes nothing else.
 # Names, not ids: the agent writes what the statement and the routine say,
 # and this route finds the vendor and the accounts, saying which it can't.
 # ============================================================================
@@ -51,7 +59,7 @@ from app.services import file_store
 router = APIRouter(prefix="/api/bookkeeper", tags=["bookkeeper"])
 
 TO_REVIEW, DONE, DISMISSED, DROP = "To review", "Done", "Dismissed", "Drop"
-KINDS = ("bill", "expense", "bill_payment", "reconciliation", "hst_return")
+KINDS = ("bill", "expense", "bill_payment", "reconciliation", "hst_return", "attachment")
 _NAME = re.compile(r"^[^/\\]+$")
 _ATTACH_TYPE = {"bill": "bill", "expense": "expense", "bill_payment": "expense"}
 
@@ -178,6 +186,8 @@ def _resolve(db: Session, item: dict) -> dict:
         return _resolve_reconciliation(db, item)
     if kind == "hst_return":
         return _resolve_hst(db, item)
+    if kind == "attachment":
+        return _resolve_attachment(db, item)
     if kind not in KINDS:
         problems.append(f"Unknown kind {kind!r}")
     vendor = _by_name(db, Vendor, item.get("vendor"))
@@ -270,6 +280,10 @@ def inbox(db: Session = Depends(get_db)):
                 if not isinstance(it, dict) or it.get("entered") or it.get("dismissed"):
                     continue
                 shown = _resolve(db, it)
+                if it.get("kind") == "attachment" and _receipt(folder, data, it) is None:
+                    shown["problems"] = shown.get("problems", []) + [
+                        f"Receipt not found in To review or Drop: {it.get('file') or '(none)'}"
+                    ]
                 if missing and _wants_statement(it):
                     # it is to carry the statement, and the statement isn't
                     # there: entering it now would leave it off
@@ -1209,3 +1223,131 @@ def _save_hst_report(db: Session, folder: Path, item: dict, got: dict, body) -> 
         )
     target.write_bytes(generate_report_pdf(sections, settings))
     return target
+
+
+# ----------------------------------------------------------------------------
+# A scanned receipt for an entry already in the books (kind "attachment").
+# The agent matched it (same vendor, amount, and date within a few days on
+# the card it was paid with); the screen shows the receipt beside the entry
+# and Attach puts the file on it. Nothing on the entry changes.
+# ----------------------------------------------------------------------------
+
+
+def _receipt(folder: Path, data: dict, item: dict) -> Optional[Path]:
+    """The receipt an attachment item names, if it is one of its file's
+    sources and is there (in To review, or still in Drop)."""
+    name = str(item.get("file") or "").strip()
+    if not name:
+        return None
+    for _, path, _inside in _sources(folder, data):
+        if path.name == name:
+            return path
+    return None
+
+
+def _attach_target(db: Session, item: dict):
+    """The entry an attachment item names: (transaction, problem)."""
+    from app.models.transactions import Transaction
+
+    to = item.get("attach_to") or {}
+    kind = str(to.get("type") or "expense")
+    try:
+        tid = int(to.get("transaction_id"))
+    except (TypeError, ValueError):
+        return None, "No entry to attach it to"
+    if kind != "expense":
+        return None, f"Can't attach a receipt to a {kind!r} entry"
+    txn = (
+        db.query(Transaction)
+        .filter(Transaction.id == tid, Transaction.source_type == "expense")
+        .first()
+    )
+    if txn is None:
+        return None, f"Entry {tid} isn't in the books"
+    if txn.replaced_by_id:
+        return None, f"Entry {tid} was changed since; its new version is {txn.replaced_by_id}"
+    return txn, None
+
+
+def _resolve_attachment(db: Session, item: dict) -> dict:
+    from app.models.attachments import Attachment
+    from app.routes.expenses import _serialize
+    from app.services.bank_register import source_link
+
+    problems = []
+    entry = None
+    txn, problem = _attach_target(db, item)
+    if problem:
+        problems.append(problem)
+    else:
+        e = _serialize(txn, db)
+        entry = {
+            "id": e.id,
+            "date": e.date.isoformat() if e.date else None,
+            "payee": e.payee,
+            "amount": round(float(e.amount or 0), 2),
+            "paid_from": e.paid_from_account_name,
+            "status": e.status,
+            "link": (source_link(txn) or f"/#/journal/{txn.id}").lstrip("/"),
+            "attachments": [
+                a.filename
+                for a in db.query(Attachment)
+                .filter(Attachment.entity_type == "expense", Attachment.entity_id == txn.id)
+                .all()
+            ],
+        }
+        amount = _money(item.get("amount"))
+        if amount is not None and abs(amount - entry["amount"]) >= 0.005:
+            problems.append(
+                f"The receipt is {amount:.2f} but the entry is {entry['amount']:.2f}"
+            )
+        if e.status == "void":
+            problems.append("The entry is void")
+        if item.get("file") and item.get("file") in entry["attachments"]:
+            problems.append(f"{item.get('file')} is already attached to it")
+    return {
+        "id": str(item.get("id")),
+        "kind": "attachment",
+        "vendor": item.get("vendor"),
+        "date": item.get("date"),
+        "total": _money(item.get("amount")),
+        "paid_from": item.get("paid_from"),
+        "file": item.get("file"),
+        "entry": entry,
+        "lines": [],
+        "questions": [str(q) for q in item.get("questions") or []],
+        "problems": problems,
+    }
+
+
+@router.post("/inbox/{name}/{item_id}/attach")
+def attach(name: str, item_id: str, db: Session = Depends(get_db)):
+    """Attach a scanned receipt to the entry it was matched to, note it in
+    the file, and file the whole thing away once nothing in it is left."""
+    folder = _need_folder(db)
+    path = _in(folder, name)
+    data = _read(path)
+    item = _item(data, item_id)
+    if item.get("kind") != "attachment":
+        raise HTTPException(status_code=400, detail="Not a receipt to attach")
+    if item.get("entered"):
+        raise HTTPException(status_code=409, detail="Already attached")
+    shown = _resolve_attachment(db, item)
+    receipt = _receipt(folder, data, item)
+    if receipt is None:
+        shown["problems"].append(f"Receipt not found in To review or Drop: {item.get('file')}")
+    if shown["problems"]:
+        raise HTTPException(status_code=400, detail="; ".join(shown["problems"]))
+    txn, _ = _attach_target(db, item)
+    file_store.add_attachment(
+        db,
+        entity_type="expense",
+        entity_id=txn.id,
+        filename=receipt.name,
+        content_type=mimetypes.guess_type(receipt.name)[0] or "application/pdf",
+        data=receipt.read_bytes(),
+    )
+    db.commit()
+    item["entered"] = {"type": "attachment", "id": txn.id, "on": date.today().isoformat()}
+    _write(path, data)
+    return {"attached": [receipt.name], "entry_id": txn.id, "filed": _settle(folder, path, data)}
