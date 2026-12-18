@@ -207,7 +207,13 @@ def _resolve(db: Session, item: dict) -> dict:
     if kind not in KINDS:
         problems.append(f"Unknown kind {kind!r}")
     vendor = _by_name(db, Vendor, item.get("vendor"))
-    if not vendor:
+    # an expense can be paid to a customer, as a cheque in QuickBooks can
+    # (ASH's transfers to Alderella Holdings Inc., a customer there): the
+    # customer's name is the payee, and no vendor is made for it
+    customer = None
+    if not vendor and kind == "expense":
+        customer = _by_name(db, Customer, item.get("vendor"))
+    if not vendor and not customer:
         problems.append(f"Vendor not found: {item.get('vendor') or '(none)'}")
     paid_from = None
     if kind in ("expense", "bill_payment"):
@@ -257,6 +263,8 @@ def _resolve(db: Session, item: dict) -> dict:
         "kind": kind,
         "vendor": item.get("vendor"),
         "vendor_id": vendor.id if vendor else None,
+        "customer_id": customer.id if customer else None,
+        "payee": customer.name if customer else None,
         "date": item.get("date"),
         "number": item.get("number") or "",
         "memo": item.get("memo") or "",

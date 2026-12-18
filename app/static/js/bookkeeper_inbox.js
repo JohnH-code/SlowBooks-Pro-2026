@@ -428,7 +428,8 @@ const BookkeeperInbox = {
             ${source.length ? `<p style="font-size:12px;">Statement: ${source.map(s => this._link(file, s)).join(' &middot; ')}</p>` : ''}
             <form onsubmit="event.preventDefault(); BookkeeperInbox.enter()">
               <div class="form-grid">
-                <div class="form-group"><label for="bk-vendor">Vendor</label>${VendorQuickAdd.html(this._vendors, { id: 'bk-vendor', required: false })}</div>
+                ${it.payee ? `<div class="form-group"><label>Payee</label><div id="bk-payee" data-customer="${Number(it.customer_id)}">${escapeHtml(it.payee)} <span style="font-size:11px; color:var(--text-muted);">(customer)</span></div></div>`
+                    : `<div class="form-group"><label for="bk-vendor">Vendor</label>${VendorQuickAdd.html(this._vendors, { id: 'bk-vendor', required: false })}</div>`}
                 <div class="form-group"><label for="bk-date">Date</label><input id="bk-date" type="date" value="${escapeHtml(it.date || '')}"></div>
                 ${it.kind !== 'bill_payment' ? `<div class="form-group"><label for="bk-number">${it.kind === 'bill' ? 'Bill no.' : 'Reference'}</label><input id="bk-number" value="${escapeHtml(it.number || '')}"></div>` : ''}
                 ${paidFrom}
@@ -581,7 +582,7 @@ const BookkeeperInbox = {
     // review.
     _pickVendor(it) {
         const sel = document.getElementById('bk-vendor');
-        if (!sel) return;
+        if (!sel || it.payee) return;
         if (it.vendor_id) { sel.value = String(it.vendor_id); return; }
         if (it.vendor) VendorQuickAdd.prefill('bk-vendor', it.vendor, this._vendors);
     },
@@ -597,7 +598,9 @@ const BookkeeperInbox = {
         if (pendingNew && !(document.getElementById('bk-vendor-new-name')?.value || '').trim()) {
             throw new Error('Enter a name for the new vendor.');
         }
-        const vendorId = pendingNew ? -1 : (fromForm ? parseInt(v('bk-vendor'), 10) || null : it.vendor_id);
+        // an expense paid to a customer: its name is the payee, no vendor
+        const payee = it.kind === 'expense' && it.payee && it.customer_id ? it.payee : null;
+        const vendorId = payee ? null : pendingNew ? -1 : (fromForm ? parseInt(v('bk-vendor'), 10) || null : it.vendor_id);
         const date = fromForm ? v('bk-date') : it.date;
         const memo = fromForm ? v('bk-memo') : it.memo;
         const number = fromForm ? (v('bk-number') || '').trim() : it.number;
@@ -609,7 +612,7 @@ const BookkeeperInbox = {
                 description: tr.querySelector('.bk-memo').value || null,
             })).filter(l => l.account_id || l.amount)
             : it.lines.map(l => ({ account_id: l.account_id, amount: num(l.amount), description: l.memo || null }));
-        if (!vendorId) throw new Error('Pick the vendor.');
+        if (!vendorId && !payee) throw new Error('Pick the vendor.');
         if (!date) throw new Error('Enter the date.');
         if (it.kind === 'bill_payment') {
             const amount = num(fromForm ? v('bk-amount') : it.total);
@@ -632,7 +635,7 @@ const BookkeeperInbox = {
         }
         if (!fromId) throw new Error('Pick the account it was paid from.');
         return ['/expenses', {
-            date, vendor_id: vendorId, paid_from_account_id: fromId,
+            date, vendor_id: vendorId, ...(payee ? { payee } : {}), paid_from_account_id: fromId,
             amount: Math.round(lines.reduce((s, l) => s + l.amount, 0) * 100) / 100,
             lines, reference: number || null, memo: memo || null,
         }];

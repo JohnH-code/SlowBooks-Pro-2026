@@ -206,3 +206,44 @@ def test_a_prepared_deposit_is_reviewed_and_entered(
     assert float(row["deposit"]) == 200.0, row
     files = client.get(f"/api/attachments/deposit/{tid}").json()
     assert [f["filename"] for f in files] == ["RBC Oct.pdf"]
+
+
+def test_an_expense_to_a_customer_is_entered_with_the_customer_as_payee(
+    browser, company, client, db_session, seed_accounts, tmp_path
+):
+    from app.models.contacts import Vendor
+    from app.models.transactions import Transaction
+
+    folder = tmp_path / "Bookkeeper"
+    (folder / "To review").mkdir(parents=True)
+    db_session.add(Settings(key="bookkeeper_folder", value=str(folder)))
+    db_session.commit()
+    r = client.post("/api/customers", json={"name": "Alderella Holdings Inc."})
+    assert r.status_code in (200, 201), r.text
+    item = {"id": "1", "kind": "expense", "vendor": "Alderella Holdings Inc.",
+            "date": "2031-10-20", "paid_from": "Checking", "memo": "Online transfer",
+            "lines": [{"account": "Loan Payable", "amount": "500.00"}], "attach": False}
+    (folder / "To review" / "rbc.json").write_text(
+        json.dumps({"title": "RBC", "source": [], "items": [item]})
+    )
+    page, handled = _open(browser, company)
+    try:
+        _visit(page, handled, "#/bookkeeper")
+        page.evaluate(
+            "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
+        )
+        page.evaluate("() => BookkeeperInbox.review('rbc.json', '1')")
+        page.wait_for_function("() => !!document.getElementById('bk-payee')", timeout=5000)
+        assert page.evaluate("() => !document.getElementById('bk-vendor')")
+        page.evaluate("() => document.querySelector('#modal-body button[type=submit]').click()")
+        page.wait_for_function(
+            "() => !(BookkeeperInbox._files || []).some(f => (f.items || []).length)",
+            timeout=8000,
+        )
+        settle(page, handled)
+    finally:
+        page.close()
+    db_session.expire_all()
+    txn = db_session.query(Transaction).filter_by(description="Expense: Alderella Holdings Inc.").one()
+    assert txn.vendor_id is None
+    assert db_session.query(Vendor).filter(Vendor.name.like("Alderella%")).count() == 0

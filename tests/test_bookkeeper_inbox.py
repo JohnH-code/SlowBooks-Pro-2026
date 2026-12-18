@@ -987,3 +987,44 @@ def test_the_deposit_screen_is_there():
     assert "'/deposits'" in js and "saved.transaction_id" in js
     assert "entity_type: 'deposit'" in js
     assert "+ New Customer" in js and "+ New Vendor" in js
+
+
+def test_an_expense_can_be_paid_to_a_customer(client, seed_accounts, folder, db_session):
+    """John, 18 Dec 2026: Alderella Holdings Inc. is a customer in ASH's
+    books; money out to it uses the same name as money in, with no vendor
+    made for it."""
+    from app.models.transactions import Transaction
+
+    r = client.post("/api/customers", json={"name": "Alderella Holdings Inc."})
+    assert r.status_code in (200, 201), r.text
+    cid = r.json()["id"]
+    _drop(folder, "rbc.json", [{
+        "id": "1", "kind": "expense", "vendor": "Alderella Holdings Inc.",
+        "date": "2026-10-20", "paid_from": "Checking", "memo": "Online transfer",
+        "lines": [{"account": "Loan Payable", "amount": "500.00"}],
+    }])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["problems"] == []
+    assert it["vendor_id"] is None and it["customer_id"] == cid
+    assert it["payee"] == "Alderella Holdings Inc."
+    # the screen saves it with the name as payee
+    r = client.post("/api/expenses", json={
+        "date": it["date"], "vendor_id": None, "payee": it["payee"],
+        "paid_from_account_id": it["paid_from_id"], "amount": 500.0,
+        "lines": [{"account_id": it["lines"][0]["account_id"], "amount": 500.0}],
+    })
+    assert r.status_code == 201, r.text
+    txn = db_session.query(Transaction).filter_by(description="Expense: Alderella Holdings Inc.").one()
+    assert txn.vendor_id is None
+    # a bill still needs a vendor
+    _drop(folder, "bill.json", [{
+        "id": "1", "kind": "bill", "vendor": "Alderella Holdings Inc.", "date": "2026-10-20",
+        "lines": [{"account": "Loan Payable", "amount": "5.00"}],
+    }])
+    files = {f["file"]: f for f in client.get("/api/bookkeeper/inbox").json()["files"]}
+    assert files["bill.json"]["items"][0]["problems"] == ["Vendor not found: Alderella Holdings Inc."]
+
+
+def test_the_customer_payee_screen_is_there():
+    js = (JS / "bookkeeper_inbox.js").read_text()
+    assert "bk-payee" in js and "...(payee ? { payee } : {})" in js
