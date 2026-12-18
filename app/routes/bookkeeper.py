@@ -31,6 +31,15 @@
 #    "questions": []}
 # with the receipt named in the file's "source". Attach puts the receipt on
 # that entry, as the Attach File button would, and changes nothing else.
+# Money received into the bank (kind "deposit"), entered through
+# /api/deposits as Make Deposits' other lines (no payments ticked):
+#   {"id": "6", "kind": "deposit", "deposit_to": "Royal Bank",
+#    "received_from": "Alison St Hill",      (a vendor, or else a customer)
+#    "date": "2026-10-26", "reference": "Online transfer 3143",
+#    "memo": "Online transfer received",
+#    "lines": [{"account": "Alison expenses to  re-imbursed",
+#               "amount": "200.00", "memo": ""}],  (negative: cash back)
+#    "attach": true, "questions": []}
 # Names, not ids: the agent writes what the statement and the routine say,
 # and this route finds the vendor and the accounts, saying which it can't.
 # ============================================================================
@@ -51,7 +60,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.accounts import Account
 from app.models.bills import Bill
-from app.models.contacts import Vendor
+from app.models.contacts import Customer, Vendor
 from app.models.settings import Settings
 from app.schemas.common import StrictModel
 from app.services import file_store
@@ -59,9 +68,14 @@ from app.services import file_store
 router = APIRouter(prefix="/api/bookkeeper", tags=["bookkeeper"])
 
 TO_REVIEW, DONE, DISMISSED, DROP = "To review", "Done", "Dismissed", "Drop"
-KINDS = ("bill", "expense", "bill_payment", "reconciliation", "hst_return", "attachment")
+KINDS = (
+    "bill", "expense", "bill_payment", "deposit", "reconciliation", "hst_return", "attachment",
+)
 _NAME = re.compile(r"^[^/\\]+$")
-_ATTACH_TYPE = {"bill": "bill", "expense": "expense", "bill_payment": "expense"}
+_ATTACH_TYPE = {"bill": "bill", "expense": "expense", "bill_payment": "expense", "deposit": "deposit"}
+# what the statement is attached to when the item is entered
+_CARRIES = ("bill", "expense", "deposit")
+DUPLICATE_DAYS = 3
 
 
 def _folder(db: Session) -> Optional[Path]:
@@ -188,6 +202,8 @@ def _resolve(db: Session, item: dict) -> dict:
         return _resolve_hst(db, item)
     if kind == "attachment":
         return _resolve_attachment(db, item)
+    if kind == "deposit":
+        return _resolve_deposit(db, item)
     if kind not in KINDS:
         problems.append(f"Unknown kind {kind!r}")
     vendor = _by_name(db, Vendor, item.get("vendor"))
@@ -256,6 +272,110 @@ def _resolve(db: Session, item: dict) -> dict:
         "questions": [str(q) for q in item.get("questions") or []],
         "problems": problems,
     }
+
+
+def _resolve_deposit(db: Session, item: dict) -> dict:
+    """A deposit as the screen shows it: the bank it goes into, who it came
+    from (a vendor, or else a customer, as Make Deposits' Received From
+    lists both), its lines' accounts, and the problems, a deposit already
+    in the books for the same amount among them."""
+    from app.services.accounting import get_undeposited_funds_id
+
+    problems = []
+    bank = _account(db, item.get("deposit_to"))
+    if not bank:
+        problems.append(f"Account not found: {item.get('deposit_to') or '(none)'}")
+    elif bank.bank_kind != "bank":
+        problems.append(f"{_account_path(db, bank)} isn't a bank account")
+        bank = None
+    name = item.get("received_from")
+    vendor = _by_name(db, Vendor, name)
+    customer = None if vendor else _by_name(db, Customer, name)
+    if not vendor and not customer:
+        problems.append(f"Not on the vendor or customer list: {name or '(none)'}")
+    uf_id = get_undeposited_funds_id(db)
+    lines = []
+    for ln in item.get("lines") or []:
+        acct = _account(db, ln.get("account"))
+        amount = _money(ln.get("amount"))
+        if not acct:
+            problems.append(f"Account not found: {ln.get('account') or '(none)'}")
+        elif bank and acct.id == bank.id:
+            problems.append(f"A line can't go to {_account_path(db, acct)}, the bank it goes into")
+        elif uf_id and acct.id == uf_id:
+            problems.append("A line can't come from Undeposited Funds")
+        if amount is None or amount == 0:
+            problems.append(f"No amount on the {ln.get('account') or ''} line")
+        lines.append(
+            {
+                "account": _account_path(db, acct) if acct else ln.get("account"),
+                "account_id": acct.id if acct else None,
+                "amount": amount,
+                "memo": ln.get("memo") or "",
+            }
+        )
+    total = round(sum(ln["amount"] or 0 for ln in lines), 2)
+    if not lines:
+        problems.append("No lines")
+    elif total <= 0:
+        problems.append("The deposit comes to $0.00 or less")
+    when = _as_date(item.get("date"))
+    if not when:
+        problems.append(f"No date, or not a date: {item.get('date') or '(none)'}")
+    elif bank and total > 0:
+        twin = _deposit_in_books(db, bank, total, when)
+        if twin:
+            problems.append(
+                f"A deposit of ${total:,.2f} on {twin.isoformat()} is already in the books"
+            )
+    return {
+        "id": str(item.get("id")),
+        "kind": "deposit",
+        "deposit_to": item.get("deposit_to"),
+        "deposit_to_id": bank.id if bank else None,
+        "received_from": name,
+        "vendor": name,
+        "vendor_id": vendor.id if vendor else None,
+        "customer_id": customer.id if customer else None,
+        "date": item.get("date"),
+        "reference": item.get("reference") or "",
+        "memo": item.get("memo") or "",
+        "lines": lines,
+        "total": total,
+        "questions": [str(q) for q in item.get("questions") or []],
+        "problems": problems,
+    }
+
+
+def _deposit_in_books(db: Session, bank: Account, total: float, when: date):
+    """The date of a live deposit into ``bank`` for ``total`` within
+    DUPLICATE_DAYS of ``when``, if the books have one."""
+    from datetime import timedelta
+
+    from app.models.transactions import Transaction, TransactionLine
+    from app.services.undeposited_funds import dead_transaction_ids
+
+    rows = (
+        db.query(Transaction)
+        .join(TransactionLine, TransactionLine.transaction_id == Transaction.id)
+        .filter(
+            Transaction.source_type == "deposit",
+            Transaction.date >= when - timedelta(days=DUPLICATE_DAYS),
+            Transaction.date <= when + timedelta(days=DUPLICATE_DAYS),
+            TransactionLine.account_id == bank.id,
+        )
+        .all()
+    )
+    live = [t for t in dict.fromkeys(rows) if t.id not in dead_transaction_ids(db, [t])]
+    for txn in sorted(live, key=lambda t: abs((t.date - when).days)):
+        debit = sum(
+            float(ln.debit or 0) - float(ln.credit or 0)
+            for ln in txn.lines
+            if ln.account_id == bank.id
+        )
+        if abs(debit - total) < 0.005:
+            return txn.date
+    return None
 
 
 @router.get("/inbox")
@@ -351,7 +471,7 @@ def _missing(folder: Path, data: dict) -> list:
 
 
 def _wants_statement(item: dict) -> bool:
-    return item.get("kind") in ("bill", "expense") and item.get("attach", True) is not False
+    return item.get("kind") in _CARRIES and item.get("attach", True) is not False
 
 
 @router.get("/statement/{name}/{n}")
@@ -377,7 +497,7 @@ def source(name: str, db: Session = Depends(get_db)):
 
 
 class Entered(StrictModel):
-    entity_type: str  # bill | expense | bill_payment
+    entity_type: str  # bill | expense | bill_payment | deposit (its transaction id)
     entity_id: int
 
 
@@ -422,9 +542,11 @@ def entered(name: str, item_id: str, body: Entered, db: Session = Depends(get_db
     item = _item(data, item_id)
     if item.get("entered"):
         raise HTTPException(status_code=409, detail="Already entered")
-    missing = _missing(folder, data) if _wants_statement(item) and body.entity_type in ("bill", "expense") else []
+    if body.entity_type not in _ATTACH_TYPE:
+        raise HTTPException(status_code=400, detail=f"Unknown entity type {body.entity_type!r}")
+    missing = _missing(folder, data) if _wants_statement(item) and body.entity_type in _CARRIES else []
     attached = []
-    if item.get("attach", True) and body.entity_type in ("bill", "expense"):
+    if item.get("attach", True) and body.entity_type in _CARRIES:
         for _, f, _inside in _sources(folder, data):
             file_store.add_attachment(
                 db,

@@ -10,29 +10,33 @@
  * item out for good. "Enter all ready" enters, one by one, every item with
  * no question and nothing to fix. A scanned receipt for an entry already
  * in the books shows beside that entry; Attach puts it on the entry and
- * changes nothing else.
+ * changes nothing else. A deposit (money received into the bank, from a
+ * vendor or customer) is entered as Make Deposits' other lines would be.
  */
 const BookkeeperInbox = {
     _files: [],
     _accounts: [],
     _vendors: [],
+    _customers: [],
 
-    KIND: { bill: 'Bill', expense: 'Cheque / card charge', bill_payment: 'Bill payment', attachment: 'Receipt' },
+    KIND: { bill: 'Bill', expense: 'Cheque / card charge', bill_payment: 'Bill payment', deposit: 'Deposit', attachment: 'Receipt' },
 
     async render() {
         // A reconciliation that balances (every line matched, $0.00, no
         // question) is signed off by Slowbooks as the inbox opens.
         const done = await API.post('/bookkeeper/inbox/finish-balanced', {}).catch(() => ({ finished: [] }));
         const finished = (done && done.finished) || [];
-        const [box, accounts, vendors] = await Promise.all([
+        const [box, accounts, vendors, customers] = await Promise.all([
             API.get('/bookkeeper/inbox'),
             API.get('/accounts?active_only=true').catch(() => []),
             API.get('/vendors?active_only=true').catch(() => []),
+            API.get('/customers?active_only=true').catch(() => []),
         ]);
         this._files = box.files || [];
         this._accounts = accounts;
         this._acctById = null;
         this._vendors = vendors;
+        this._customers = Array.isArray(customers) ? customers : [];
         let html = `<div class="page-header"><h2>Bookkeeper Inbox</h2>
             ${this._ready().length ? `<button class="btn btn-primary" data-write onclick="BookkeeperInbox.enterReady()">Enter all ready (${this._ready().length})</button>` : ''}</div>`;
         if (finished.length) {
@@ -93,6 +97,10 @@ const BookkeeperInbox = {
     _isTax: ln => /GST|HST|PST|QST|sales tax/i.test(ln.account || ''),
     _accountsOf(it) {
         if (it.kind === 'bill_payment') return `from ${it.paid_from || ''}`;
+        if (it.kind === 'deposit') {
+            const names = (it.lines || []).map(ln => ln.account).filter((a, i, all) => a && all.indexOf(a) === i);
+            return `${names.join(', ')} (to ${it.deposit_to || ''})`;
+        }
         if (it.kind === 'reconciliation') return it.account || '';
         if (it.kind === 'hst_return') return 'GST/HST Payable';
         if (it.kind === 'attachment') return `on ${(it.entry && it.entry.paid_from) || it.paid_from || ''}`;
@@ -103,7 +111,7 @@ const BookkeeperInbox = {
 
     // The HST on an item, or "No HST" (a payment has none to show).
     _hstOf(it) {
-        if (['bill_payment', 'reconciliation', 'hst_return', 'attachment'].includes(it.kind)) return '';
+        if (['bill_payment', 'deposit', 'reconciliation', 'hst_return', 'attachment'].includes(it.kind)) return '';
         const tax = (it.lines || []).filter(ln => this._isTax(ln)).reduce((s, ln) => s + (Number(ln.amount) || 0), 0);
         return tax ? formatCurrency(Math.round(tax * 100) / 100) : '<span style="color:var(--text-muted);">No HST</span>';
     },
@@ -114,6 +122,7 @@ const BookkeeperInbox = {
         if (it.kind === 'hst_return') return `GST/HST return ${it.start ? formatDate(it.start) : ''} to ${it.end ? formatDate(it.end) : ''}`;
         if (it.kind === 'reconciliation') return `Reconcile to ${it.statement_date ? formatDate(it.statement_date) : 'statement'}`;
         if (it.kind === 'attachment') return `Attach receipt${it.entry && it.entry.date ? ` to the ${formatDate(it.entry.date)} entry` : ''}`;
+        if (it.kind === 'deposit') return `Deposit from ${it.received_from || ''}`;
         if (it.kind === 'bill') return `Bill ${it.number || ''}`.trim();
         if (it.kind === 'bill_payment') return `Payment of ${it.bill_number || 'bill'}`;
         const from = this._accounts.find(a => a.id === it.paid_from_id);
@@ -338,6 +347,8 @@ const BookkeeperInbox = {
         return `<a href="/api/bookkeeper/statement/${encodeURIComponent(file)}/${Number(s.n)}" target="_blank" rel="noopener">${escapeHtml(s.name)}</a>`;
     },
 
+    // In each file's own order (a statement's deposits and charges come
+    // before its reconciliation, which then matches them as it reloads).
     _ready() {
         const out = [];
         for (const f of this._files) for (const it of f.items || []) {
@@ -396,6 +407,7 @@ const BookkeeperInbox = {
         if (it.kind === 'reconciliation') return this.reviewReconciliation(file, it);
         if (it.kind === 'hst_return') return this.reviewHst(file, it);
         if (it.kind === 'attachment') return this.reviewAttachment(file, it);
+        if (it.kind === 'deposit') return this.reviewDeposit(file, it);
         this._open = { file, id, kind: it.kind, bill_id: it.bill_id };
         const notes = [...it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`),
             ...it.questions.map(q => `<li>${escapeHtml(q)}</li>`)].join('');
@@ -433,6 +445,136 @@ const BookkeeperInbox = {
         this.total();
     },
 
+    // A deposit, as Make Deposits takes money received straight from
+    // another account: the bank it goes into, who it came from (a vendor or
+    // a customer, typed into, or "+ New Vendor" / "+ New Customer"), and
+    // its lines. Enter saves it through /deposits.
+    reviewDeposit(file, it) {
+        this._open = { file, id: it.id, kind: it.kind };
+        const notes = [...it.problems.map(p => `<li class="error">${escapeHtml(p)}</li>`),
+            ...it.questions.map(q => `<li>${escapeHtml(q)}</li>`)].join('');
+        const source = (this._files.find(f => f.file === file) || {}).source || [];
+        const banks = this._accounts.filter(a => a.bank_kind === 'bank' || a.id === it.deposit_to_id);
+        // a name, a bank or an account not found is fixed here; one already
+        // in the books is not entered again
+        const twin = it.problems.some(p => /already in the books/.test(p));
+        openModal(`Review — Deposit from ${escapeHtml(it.received_from || '')}`, `
+            ${notes ? `<ul style="margin:0 0 10px; padding-left:18px;">${notes}</ul>` : ''}
+            ${source.length ? `<p style="font-size:12px;">Statement: ${source.map(s => this._link(file, s)).join(' &middot; ')}</p>` : ''}
+            <form onsubmit="event.preventDefault(); BookkeeperInbox.enter()">
+              <div class="form-grid">
+                <div class="form-group"><label for="bk-to">Deposit to</label>
+                  <select id="bk-to"><option value="">— pick the bank —</option>${banks.map(a => `<option value="${a.id}" ${a.id === it.deposit_to_id ? 'selected' : ''}>${accountLabel(a, this._acctPath(a))}</option>`).join('')}</select></div>
+                <div class="form-group"><label for="bk-date">Date</label><input id="bk-date" type="date" value="${escapeHtml(it.date || '')}"></div>
+                <div class="form-group"><label for="bk-received">Received from</label>
+                  <select id="bk-received" data-search onchange="BookkeeperInbox.receivedChanged()">${this._receivedOptions(it)}</select>
+                  <div id="bk-received-new" style="display:none; margin-top:8px; padding:8px; border:1px solid var(--gray-300); border-radius:4px; background:var(--primary-light);">
+                    <div id="bk-received-new-title" style="font-weight:700; font-size:11px; margin-bottom:6px;"></div>
+                    <input id="bk-received-new-name" placeholder="Name *" aria-label="New name" aria-required="true" maxlength="200" style="width:100%;">
+                    <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Added when you click Enter.</div>
+                  </div></div>
+                <div class="form-group"><label for="bk-number">Reference</label><input id="bk-number" value="${escapeHtml(it.reference || '')}"></div>
+                <div class="form-group full-width"><label for="bk-memo">Memo</label><input id="bk-memo" value="${escapeHtml(it.memo || '')}"></div>
+              </div>
+              <table style="width:100%; margin-top:8px;"><thead><tr><th scope="col">From account</th><th scope="col" class="amount">Amount</th><th scope="col">Memo</th><th scope="col"><span class="visually-hidden">Remove</span></th></tr></thead>
+                <tbody id="bk-lines">${it.lines.map(l => this._lineRow(l)).join('')}</tbody></table>
+              <div style="display:flex; justify-content:space-between; margin-top:6px;">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="document.getElementById('bk-lines').insertAdjacentHTML('beforeend', BookkeeperInbox._lineRow())">+ Line</button>
+                <strong>Total <span id="bk-total"></span></strong></div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary" data-write ${twin ? 'disabled title="This deposit is already in the books: Dismiss it, or Cancel"' : ''}>Enter</button>
+              </div>
+            </form>`, { wide: true });
+        document.getElementById('modal')?.classList.add('modal--wide');
+        if (!it.vendor_id && !it.customer_id && it.received_from) {
+            // not on either list: "+ New Vendor" with the statement's name
+            const sel = document.getElementById('bk-received');
+            if (sel) { sel.value = '__newv__'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+            const n = document.getElementById('bk-received-new-name');
+            if (n) n.value = it.received_from;
+        }
+        this.total();
+    },
+
+    // Received From's list, as Make Deposits': customers, then vendors
+    // (c:<id>, v:<id>), and "+ New Customer" / "+ New Vendor".
+    _receivedOptions(it) {
+        const opt = (kind, x, hit) => `<option value="${kind}:${x.id}" ${hit ? 'selected' : ''}>${escapeHtml(x.name || '')}</option>`;
+        const add = VendorQuickAdd.canAdd() ? '<option value="__newc__">+ New Customer</option><option value="__newv__">+ New Vendor</option>' : '';
+        return '<option value=""></option>' + add
+            + (this._customers.length ? `<optgroup label="Customers">${this._customers.map(c => opt('c', c, !it.vendor_id && c.id === it.customer_id)).join('')}</optgroup>` : '')
+            + (this._vendors.length ? `<optgroup label="Vendors">${this._vendors.map(v => opt('v', v, v.id === it.vendor_id)).join('')}</optgroup>` : '');
+    },
+
+    receivedChanged() {
+        const sel = document.getElementById('bk-received');
+        const box = document.getElementById('bk-received-new');
+        if (!sel || !box) return;
+        const kind = sel.value === '__newc__' ? 'Customer' : sel.value === '__newv__' ? 'Vendor' : null;
+        box.style.display = kind ? 'block' : 'none';
+        if (kind) document.getElementById('bk-received-new-title').textContent = `Quick Add ${kind}`;
+    },
+
+    // The deposit's Received From as an id: a new customer or vendor typed
+    // under "+ New" is set up now (or the one already on the list by that
+    // name is taken).
+    async _ensureReceived() {
+        const sel = document.getElementById('bk-received');
+        const value = sel ? sel.value : '';
+        if (value !== '__newc__' && value !== '__newv__') return;
+        const customer = value === '__newc__';
+        const name = (document.getElementById('bk-received-new-name')?.value || '').trim();
+        if (!name) throw new Error(`Enter a name for the new ${customer ? 'customer' : 'vendor'}.`);
+        const list = customer ? this._customers : this._vendors;
+        const made = list.find(x => String(x.name || '').trim().toLowerCase() === name.toLowerCase())
+            || await API.post(customer ? '/customers' : '/vendors', { name });
+        if (!list.some(x => x.id === made.id)) list.push(made);
+        const v = `${customer ? 'c' : 'v'}:${made.id}`;
+        if (!sel.querySelector(`option[value="${v}"]`)) sel.insertAdjacentHTML('beforeend', `<option value="${v}">${escapeHtml(made.name)}</option>`);
+        sel.value = v;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+    },
+
+    _depositPayload(it, fromForm, { newName = false } = {}) {
+        const v = id => document.getElementById(id)?.value;
+        const num = x => Math.round((parseFloat(x) || 0) * 100) / 100;
+        let who = { vendor_id: it.vendor_id || null, customer_id: it.vendor_id ? null : (it.customer_id || null) };
+        if (fromForm) {
+            const got = v('bk-received') || '';
+            const m = /^([cv]):(\d+)$/.exec(got);
+            if (m) who = m[1] === 'c' ? { customer_id: Number(m[2]), vendor_id: null } : { vendor_id: Number(m[2]), customer_id: null };
+            else if (newName && (got === '__newc__' || got === '__newv__')) {
+                if (!(v('bk-received-new-name') || '').trim()) throw new Error('Enter a name for the new ' + (got === '__newc__' ? 'customer.' : 'vendor.'));
+                who = { vendor_id: -1, customer_id: null };   // set up on Enter
+            } else who = { vendor_id: null, customer_id: null };
+        }
+        const toId = fromForm ? parseInt(v('bk-to'), 10) || null : it.deposit_to_id;
+        const date = fromForm ? v('bk-date') : it.date;
+        const memo = fromForm ? v('bk-memo') : it.memo;
+        const reference = fromForm ? (v('bk-number') || '').trim() : it.reference;
+        const lines = fromForm
+            ? Array.from(document.querySelectorAll('#bk-lines .bk-line')).map(tr => ({
+                account_id: parseInt(tr.querySelector('.bk-acct').value, 10) || null,
+                amount: num(tr.querySelector('.bk-amt').value),
+                description: tr.querySelector('.bk-memo').value || null,
+            })).filter(l => l.account_id || l.amount)
+            : it.lines.map(l => ({ account_id: l.account_id, amount: num(l.amount), description: l.memo || null }));
+        if (!toId) throw new Error('Pick the bank it goes into.');
+        if (!who.vendor_id && !who.customer_id) throw new Error('Pick who it was received from.');
+        if (!date) throw new Error('Enter the date.');
+        if (!lines.length || lines.some(l => !l.account_id)) throw new Error('Every line needs an account.');
+        if (lines.some(l => !l.amount)) throw new Error('Every line needs an amount.');
+        const total = Math.round(lines.reduce((s, l) => s + l.amount, 0) * 100) / 100;
+        if (total <= 0) throw new Error('The deposit comes to $0.00 or less.');
+        const name = who.customer_id ? { customer_id: who.customer_id } : { vendor_id: who.vendor_id };
+        return ['/deposits', {
+            deposit_to_account_id: toId, date, reference: reference || null,
+            total, line_ids: [],
+            other_lines: lines.map(l => ({ account_id: l.account_id, amount: l.amount, ...name, memo: l.description || memo || null })),
+        }];
+    },
+
     // The vendor the agent named: picked when the books have it; when they
     // don't, "+ New Vendor" opens with the statement's name filled in, so a
     // new vendor is added here (Save, or simply Enter) without leaving the
@@ -446,6 +588,7 @@ const BookkeeperInbox = {
 
     // The item as the form now has it (or, for Enter all ready, as prepared).
     _payload(it, fromForm, { newVendor = false } = {}) {
+        if (it.kind === 'deposit') return this._depositPayload(it, fromForm, { newName: newVendor });
         const v = id => document.getElementById(id)?.value;
         const num = x => Math.round((parseFloat(x) || 0) * 100) / 100;
         // newVendor: the check before Enter, when "+ New Vendor" with a name
@@ -501,6 +644,11 @@ const BookkeeperInbox = {
         }
         const [url, body] = this._payload(it, fromForm);
         const saved = await API.post(url, body);
+        // a deposit is its transaction: /deposits answers {transaction_id}
+        if (it.kind === 'deposit') {
+            return API.post(`/bookkeeper/inbox/${encodeURIComponent(file)}/${encodeURIComponent(it.id)}/entered`,
+                { entity_type: 'deposit', entity_id: saved.transaction_id });
+        }
         const type = it.kind === 'bill' ? 'bill' : (it.kind === 'expense' ? 'expense' : 'bill_payment');
         return API.post(`/bookkeeper/inbox/${encodeURIComponent(file)}/${encodeURIComponent(it.id)}/entered`,
             { entity_type: type, entity_id: saved.id });
@@ -516,9 +664,13 @@ const BookkeeperInbox = {
                 throw new Error(`The statement isn't in To review or Drop (${it.missing_statement.join(', ')}), so it can't be attached. Put it there and open the inbox again.`);
             }
             this._payload(it, true, { newVendor: true });  // the form's own checks first
-            const vid = await VendorQuickAdd.ensure('bk-vendor', { required: false });
-            if (vid && !this._vendors.some(v => v.id === vid)) {
-                this._vendors.push({ id: vid, name: document.getElementById('bk-vendor')?.selectedOptions[0]?.textContent || '' });
+            if (it.kind === 'deposit') {
+                await this._ensureReceived();
+            } else {
+                const vid = await VendorQuickAdd.ensure('bk-vendor', { required: false });
+                if (vid && !this._vendors.some(v => v.id === vid)) {
+                    this._vendors.push({ id: vid, name: document.getElementById('bk-vendor')?.selectedOptions[0]?.textContent || '' });
+                }
             }
             const res = await this._post(file, it, true);
             closeModal();

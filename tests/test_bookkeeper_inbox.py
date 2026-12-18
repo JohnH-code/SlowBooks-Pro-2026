@@ -812,3 +812,178 @@ def test_the_receipt_screen_is_there():
     assert "/attach`" in js
     assert "reviewAttachment(file, it)" in js
     assert "attachment: 'Receipt'" in js
+
+
+# ----------------------------------------------------------------------------
+# Deposits (18 Dec 2026): money received into the bank, as ASH's transfers in
+# from Alison St Hill, prepared by the agent and entered through /deposits.
+# ----------------------------------------------------------------------------
+
+
+def _deposit(**over):
+    item = {
+        "id": "6",
+        "kind": "deposit",
+        "deposit_to": "Checking",
+        "received_from": "Alison St Hill",
+        "date": "2026-10-26",
+        "reference": "Online transfer 3143",
+        "memo": "Online transfer received",
+        "lines": [{"account": "Loan Payable", "amount": "200.00", "memo": ""}],
+        "attach": True,
+        "questions": [],
+    }
+    item.update(over)
+    return item
+
+
+def _enter_deposit(client, it, name="rbc.json"):
+    who = {"customer_id": it["customer_id"]} if it["customer_id"] else {"vendor_id": it["vendor_id"]}
+    r = client.post(
+        "/api/deposits",
+        json={
+            "deposit_to_account_id": it["deposit_to_id"],
+            "date": it["date"],
+            "reference": it["reference"] or None,
+            "total": it["total"],
+            "line_ids": [],
+            "other_lines": [
+                {"account_id": ln["account_id"], "amount": ln["amount"], **who,
+                 "memo": ln["memo"] or it["memo"] or None}
+                for ln in it["lines"]
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    tid = r.json()["transaction_id"]
+    r = client.post(
+        f"/api/bookkeeper/inbox/{name}/{it['id']}/entered",
+        json={"entity_type": "deposit", "entity_id": tid},
+    )
+    assert r.status_code == 200, r.text
+    return tid, r.json()
+
+
+def test_a_deposit_item_resolves_its_bank_name_and_accounts(client, seed_accounts, folder):
+    vid = _vendor(client, "Alison St Hill")
+    _drop(folder, "rbc.json", [_deposit()])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["kind"] == "deposit" and it["problems"] == []
+    assert it["deposit_to_id"] == seed_accounts["1000"].id
+    assert it["vendor_id"] == vid and it["customer_id"] is None
+    assert it["lines"][0]["account_id"] == seed_accounts["2400"].id
+    assert it["total"] == 200.0 and it["reference"] == "Online transfer 3143"
+
+
+@pytest.mark.parametrize(
+    "over, problem",
+    [
+        ({"received_from": "Nobody Ltd"}, "Not on the vendor or customer list: Nobody Ltd"),
+        ({"deposit_to": "Loan Payable"}, "Loan Payable isn't a bank account"),
+        ({"deposit_to": "No Such Bank"}, "Account not found: No Such Bank"),
+        ({"lines": [{"account": "Checking", "amount": "200.00"}]},
+         "A line can't go to Checking, the bank it goes into"),
+        ({"lines": [{"account": "Undeposited Funds", "amount": "200.00"}]},
+         "A line can't come from Undeposited Funds"),
+        ({"lines": []}, "No lines"),
+        ({"lines": [{"account": "Loan Payable", "amount": "-5.00"}]},
+         "The deposit comes to $0.00 or less"),
+    ],
+)
+def test_a_deposit_item_says_what_is_wrong(client, seed_accounts, folder, over, problem):
+    _vendor(client, "Alison St Hill")
+    _drop(folder, "rbc.json", [_deposit(**over)])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert problem in it["problems"], it["problems"]
+
+
+def test_a_deposit_from_a_customer_carries_the_customer(client, seed_accounts, folder, TestSession):
+    from app.models.transactions import TransactionLine
+
+    r = client.post("/api/customers", json={"name": "Alison St Hill"})
+    assert r.status_code in (200, 201), r.text
+    cid = r.json()["id"]
+    _drop(folder, "rbc.json", [_deposit()])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert it["customer_id"] == cid and it["vendor_id"] is None and it["problems"] == []
+    tid, _ = _enter_deposit(client, it)
+    with TestSession() as s:
+        credit = (
+            s.query(TransactionLine)
+            .filter_by(transaction_id=tid, account_id=seed_accounts["2400"].id)
+            .one()
+        )
+        assert credit.customer_id == cid
+
+
+def test_entering_a_deposit_posts_it_attaches_the_statement_and_files_it(
+    client, seed_accounts, folder, db_session
+):
+    from app.models.transactions import TransactionLine
+
+    _vendor(client, "Alison St Hill")
+    _drop(folder, "rbc.json", [_deposit()], source=("RBC Oct.pdf",))
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    tid, got = _enter_deposit(client, it)
+    assert got == {"attached": ["RBC Oct.pdf"], "missing": [], "filed": True}
+    lines = {
+        ln.account_id: (float(ln.debit), float(ln.credit))
+        for ln in db_session.query(TransactionLine).filter_by(transaction_id=tid).all()
+    }
+    assert lines == {
+        seed_accounts["1000"].id: (200.0, 0.0),
+        seed_accounts["2400"].id: (0.0, 200.0),
+    }
+    (a,) = db_session.query(Attachment).filter_by(entity_type="deposit", entity_id=tid).all()
+    assert a.filename == "RBC Oct.pdf"
+    month = folder / "Done" / date.today().strftime("%Y-%m")
+    kept = json.loads((month / "rbc.json").read_text())
+    assert kept["items"][0]["entered"] == {
+        "type": "deposit", "id": tid, "on": date.today().isoformat()
+    }
+
+
+def test_an_entered_deposit_matches_its_statement_line(client, seed_accounts, folder):
+    _vendor(client, "Alison St Hill")
+    recon = {
+        "id": "9",
+        "kind": "reconciliation",
+        "account": "Checking",
+        "statement_date": "2026-11-02",
+        "opening_balance": "0.00",
+        "closing_balance": "200.00",
+        "lines": [{"date": "2026-10-26",
+                   "description": "Online transfer received - 3143 ALISON ST.HILL",
+                   "amount": "200.00"}],
+    }
+    _drop(folder, "rbc.json", [_deposit(), recon])
+    dep, rec = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert any(p.startswith("Not in the books: 2026-10-26") for p in rec["problems"])
+    _enter_deposit(client, dep)
+    (rec,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert rec["problems"] == [] and rec["difference"] == 0
+    (m,) = rec["matched"]
+    assert m["amount"] == 200.0 and m["link"].startswith("#/deposits")
+
+
+def test_a_deposit_already_in_the_books_is_not_entered_twice(client, seed_accounts, folder):
+    _vendor(client, "Alison St Hill")
+    _drop(folder, "one.json", [_deposit()])
+    (it,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    _enter_deposit(client, it, "one.json")
+    _drop(folder, "two.json", [_deposit(date="2026-10-28")])
+    (again,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert again["problems"] == ["A deposit of $200.00 on 2026-10-26 is already in the books"]
+    # four days off, or another amount, is another deposit
+    (folder / "To review" / "two.json").unlink()
+    _drop(folder, "two.json", [_deposit(date="2026-10-31")])
+    (later,) = client.get("/api/bookkeeper/inbox").json()["files"][0]["items"]
+    assert later["problems"] == []
+
+
+def test_the_deposit_screen_is_there():
+    js = (JS / "bookkeeper_inbox.js").read_text()
+    assert "deposit: 'Deposit'" in js and "reviewDeposit" in js
+    assert "'/deposits'" in js and "saved.transaction_id" in js
+    assert "entity_type: 'deposit'" in js
+    assert "+ New Customer" in js and "+ New Vendor" in js

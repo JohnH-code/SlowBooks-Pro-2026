@@ -146,3 +146,63 @@ def test_voiding_the_opened_line_comes_back_to_the_review(
         assert text.count("37.00") >= 2, text
     finally:
         page.close()
+
+
+def test_a_prepared_deposit_is_reviewed_and_entered(
+    browser, company, client, db_session, seed_accounts, tmp_path
+):
+    """18 Dec 2026: ASH's transfers in from Alison St Hill, prepared as
+    deposit items; Review, then Enter, saves the deposit through /deposits
+    with the statement attached, and it is in the bank's register."""
+    folder = tmp_path / "Bookkeeper"
+    (folder / "To review").mkdir(parents=True)
+    db_session.add(Settings(key="bookkeeper_folder", value=str(folder)))
+    db_session.commit()
+    r = client.post("/api/vendors", json={"name": "Alison St Hill"})
+    assert r.status_code in (200, 201), r.text
+    (folder / "To review" / "RBC Oct.pdf").write_bytes(b"%PDF-1.4 statement")
+    item = {
+        "id": "6", "kind": "deposit", "deposit_to": "Checking",
+        "received_from": "Alison St Hill", "date": "2031-10-26",
+        "reference": "Online transfer 3143", "memo": "Online transfer received",
+        "lines": [{"account": "Loan Payable", "amount": "200.00", "memo": ""}],
+        "attach": True, "questions": [],
+    }
+    (folder / "To review" / "rbc.json").write_text(
+        json.dumps({"title": "RBC", "source": ["RBC Oct.pdf"], "items": [item]})
+    )
+    page, handled = _open(browser, company)
+    try:
+        _visit(page, handled, "#/bookkeeper")
+        page.evaluate(
+            "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
+        )
+        assert "Deposit from Alison St Hill" in page.inner_text("#page-content")
+        page.evaluate("() => BookkeeperInbox.review('rbc.json', '6')")
+        page.wait_for_function("() => !!document.getElementById('bk-received')", timeout=5000)
+        settle(page, handled)
+        assert page.evaluate("() => document.getElementById('bk-to').value") == str(
+            seed_accounts["1000"].id
+        )
+        assert page.evaluate("() => document.getElementById('bk-received').value").startswith("v:")
+        assert "$200.00" in page.inner_text("#bk-total")
+        page.evaluate("() => document.querySelector('#modal-body button[type=submit]').click()")
+        page.wait_for_function(
+            "() => !(BookkeeperInbox._files || []).some(f => (f.items || []).length)",
+            timeout=8000,
+        )
+        settle(page, handled)
+    finally:
+        page.close()
+    month = next((folder / "Done").iterdir())
+    kept = json.loads((month / "rbc.json").read_text())
+    entered = kept["items"][0]["entered"]
+    assert entered["type"] == "deposit"
+    tid = entered["id"]
+    reg = client.get(
+        f"/api/banking/check-register?account_id={seed_accounts['1000'].id}"
+    ).json()
+    (row,) = [e for e in reg["entries"] if e.get("transaction_id") == tid]
+    assert float(row["deposit"]) == 200.0, row
+    files = client.get(f"/api/attachments/deposit/{tid}").json()
+    assert [f["filename"] for f in files] == ["RBC Oct.pdf"]
