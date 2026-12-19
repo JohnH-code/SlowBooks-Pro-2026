@@ -68,6 +68,7 @@ from tests.test_theme_contrast import (  # noqa: E402,F401  (the fixtures)
     company_fixture,
     settle,
 )
+from tests.splash import NO_SPLASH  # noqa: E402
 
 JS = Path(__file__).resolve().parents[1] / "app" / "static" / "js"
 USER_PW = "long-enough-pw"
@@ -263,6 +264,24 @@ SWEEP = r"""(root) => {
 
 OPEN = "() => !document.getElementById('modal-overlay').classList.contains('hidden')"
 
+# A record's Activity panel (#894) is drawn as "Activity" and its count is
+# asked for once it is on the page (ActivityPanel.loadCount, a timer after
+# the dialog opens): the heading then reads "Activity (N)". The count can
+# land after the quiet settle waits for, so one sign-in's sweep read
+# "Activity" and the other's "Activity (N)", and the same read showed as
+# lost (BillsPage.view on a CI run). Every panel's count drawn is the state
+# the sweep reads.
+COUNTED = """(root) => [...document.querySelectorAll(root + ' .activity-panel .activity-count')]
+    .every(c => c.textContent !== '')"""
+
+
+def _sweep(page, root):
+    """The controls under `root`, read once what the page fills in after it
+    opens has landed."""
+    page.wait_for_function(COUNTED, arg=root)
+    return page.evaluate(SWEEP, root)
+
+
 # What the two gate agents found still offered to a read-only sign-in on
 # 079732a (skytech's W-L17 leftovers, and macbase1's Choose File). The
 # admin's pages must show each as a write, or the sweep is not looking.
@@ -284,6 +303,8 @@ FOUND_ON_PAGES = {
         "Import CSV",
         "Save AI settings",
         "Test",
+        # bank feed setup's, on Banking until #1322
+        "Connect",
     },
     "#/batch-payments": {"Select All", "Apply Batch Payment"},
     # the other deposits' rows on the slip (#792)
@@ -291,7 +312,8 @@ FOUND_ON_PAGES = {
     "#/quick-entry": {"Save & Next (Ctrl+Enter)"},
     "#/bill-entry": {"Save & Next (Ctrl+Enter)"},
     "#/csv": {"Import"},
-    "#/banking": {"Connect"},
+    # ("#/banking": Connect went to #/settings with bank feed setup, #1322:
+    # with no feed connected Banking draws only the link to the setup)
 }
 FOUND_IN_DIALOGS = {
     "InvoicesPage.view({sent})": {"file"},
@@ -454,7 +476,7 @@ def _sweep_pages(browser, client, role, books):
                 seen = {c["key"] for c in swept[route]}
                 swept[route] += [
                     c
-                    for c in page.evaluate(SWEEP, "#page-content")
+                    for c in _sweep(page, "#page-content")
                     if c["key"] not in seen
                     # the list's own tabs: which groups a sign-in is shown
                     # is tests/test_browser_settings_groups.py's
@@ -473,9 +495,7 @@ def _sweep_pages(browser, client, role, books):
         for tab in JOB_TABS:
             page.evaluate("async (t) => { await JobsPage.setTab(t); }", tab)
             settle(page, handled)
-            swept[f"#/jobs/{books['job']} ({tab})"] = page.evaluate(
-                SWEEP, "#page-content"
-            )
+            swept[f"#/jobs/{books['job']} ({tab})"] = _sweep(page, "#page-content")
         sidebar = page.evaluate(
             """() => [...document.querySelectorAll('#sidebar .nav-link')]
             .filter(a => a.getClientRects().length).map(a => a.dataset.page)"""
@@ -522,7 +542,7 @@ def _sweep_dialogs(browser, client, role, books, columns=None):
                 unopened.append(f"{opener}: {str(exc).splitlines()[0]}")
                 continue
             settle(page, handled)
-            swept[opener] = page.evaluate(SWEEP, "#modal")
+            swept[opener] = _sweep(page, "#modal")
             if columns is not None:
                 columns[opener] = page.evaluate(
                     "() => [...document.querySelectorAll('#modal th')]"
@@ -732,6 +752,12 @@ ADMIN_ON_PAGES = {
 KEEPER_NOTES = {
     "#/settings": [
         "Company settings are changed by an administrator.",
+        # bank feed setup, the first section of Connections (#1322; the
+        # sentence was on Banking's feed cards). Once on each feed's card,
+        # SimpleFIN's and Mercury's: each has a connect form of its own
+        # that a bookkeeper is not offered, and says so where it was
+        "An administrator connects the bank feed.",
+        "An administrator connects the bank feed.",
         "AI settings are changed by an administrator.",
         "Backups are made, downloaded and restored by an administrator.",
     ],
@@ -801,6 +827,9 @@ def test_a_bookkeeper_on_a_first_page_of_settings(browser, company, books, db_se
         got = page.evaluate("""() => {
             const shown = el => !!el && el.getClientRects().length > 0;
             const form = document.getElementById('settings-form');
+            // the sentences are read from the whole panel, as the page sweep
+            // reads them: Bank Feeds is beside the form, not in it (#1322)
+            const panel = document.getElementById('settings-panel');
             const named = [...form.querySelectorAll('[name]')];
             const add = document.getElementById('new-class-name');
             const got = {
@@ -814,9 +843,12 @@ def test_a_bookkeeper_on_a_first_page_of_settings(browser, company, books, db_se
                 SettingsPage.openGroup(g);
                 got.save = got.save || shown(document.getElementById('settings-save-btn'));
                 got.picker = got.picker || shown(document.getElementById('logo-upload'));
-                for (const n of [...form.querySelectorAll('[data-admin-note]')].filter(shown)) {
+                // a sentence an earlier group showed is not counted again;
+                // one a group shows twice (each bank feed's card) is
+                const before = [...got.notes];
+                for (const n of [...panel.querySelectorAll('[data-admin-note]')].filter(shown)) {
                     const t = n.textContent.trim();
-                    if (!got.notes.includes(t)) got.notes.push(t);
+                    if (!before.includes(t)) got.notes.push(t);
                 }
                 got.add_class = got.add_class || (shown(add) && !add.disabled);
             }
@@ -871,10 +903,7 @@ def test_a_read_only_sign_in_opens_a_fields_note_in_a_locked_form(
     opened = []
     try:
         # the welcome splash is up over the page, and a real click is wanted
-        page.evaluate(
-            "() => { const s = document.getElementById('splash');"
-            " if (s) s.classList.add('hidden'); }"
-        )
+        page.evaluate(NO_SPLASH)
         for route, opener in LOCKED_FORMS_WITH_HINTS:
             _visit(page, handled, route.format(**books))
             page.evaluate("() => closeModal()")

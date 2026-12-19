@@ -470,10 +470,10 @@ def test_books_from_before_2_9_get_the_default_asset_type_at_the_upgrade(tmp_pat
     db, cfg = _books_before_the_type(tmp_path, "old", CHART)
     script = ScriptDirectory.from_config(cfg)
     assert script.get_revision("407d52f22d78").down_revision == "d7b3f9a1c5e2"
-    # John's build: its own merge revision (e3f4a5b6c7d9) is the head, on
-    # top of 2.32.0's (the estimate void, #1128) and John's earlier one
-    assert "c1128e5a7d0f" in script.get_revision("e3f4a5b6c7d9").down_revision
-    assert script.get_heads() == ["e3f4a5b6c7d9"]
+    # John's build: its own merge revision (f4a5b6c7d8e0) is the head, on
+    # top of 2.33.0's (lien waivers received, program holds, #1569) and John's 2.32.0 one
+    assert "a1569c3e7d2b" in script.get_revision("f4a5b6c7d8e0").down_revision
+    assert script.get_heads() == ["f4a5b6c7d8e0"]
     command.upgrade(cfg, "407d52f22d78")
     types, accounts = _after_upgrade(db)
     expense = accounts["Depreciation Expense"]

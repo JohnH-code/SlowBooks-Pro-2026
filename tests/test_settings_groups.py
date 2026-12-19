@@ -21,7 +21,10 @@ JS = (ROOT / "app" / "static" / "js" / "settings.js").read_text(encoding="utf-8"
 EXPECTED = {
     "company": [
         "settings-h-company-information",
+        # the company's optional areas (#1320)
+        "settings-h-features",
         "settings-h-company-logo",
+        "settings-h-app-icon",
         "settings-h-closing-date",
     ],
     "sales": [
@@ -33,6 +36,7 @@ EXPECTED = {
         # John's build: Sales Tax (GST/HST)
         "settings-h-sales-tax",
         "settings-h-collections",
+        "settings-h-bill-job-costs",
     ],
     "email": [
         "settings-h-email-smtp",
@@ -55,15 +59,20 @@ EXPECTED = {
     ],
     "connections": [
         "settings-h-deposits",
+        # Pay Bills' default pay-from account (#1423)
+        "settings-h-bill-payments",
         "settings-h-online-payments",
         "settings-h-ai-insights",
         "settings-h-claude-agents",  # SlowBooks Switchboard (#829)
         "settings-h-receipt-scanning",
+        # bank feed setup, moved here from Banking (#1322)
+        "settings-h-bank-feeds",
     ],
     "preferences": [
         "settings-h-my-preferences",
         "settings-h-menu",
         "settings-h-sounds",
+        "settings-h-install-app",
         "settings-h-warnings",
     ],
     "security": [
@@ -107,7 +116,7 @@ def test_every_section_carries_a_known_group():
     tags = _section_tags()
     # every section of the page, the conditional ones too; one more in
     # John's build, its GST/HST section (Sales Tax)
-    assert len(tags) == 37
+    assert len(tags) == 43
     missing = [t for t in tags if 'data-group="' not in t]
     assert missing == [], "a section with no data-group: " + "; ".join(missing)
     unknown = [

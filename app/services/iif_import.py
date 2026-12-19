@@ -275,6 +275,13 @@ def _parse_iif_date(s: str) -> date:
     return None
 
 
+def _hidden(row: dict) -> bool:
+    """QuickBooks flags an inactive list entry HIDDEN=Y. Inactive here
+    means kept on historical rows and absent from entry-form dropdowns.
+    A row with no HIDDEN column is active."""
+    return row.get("HIDDEN", "").strip().upper() in ("Y", "YES", "TRUE")
+
+
 def _parse_decimal(s: str) -> Decimal:
     """Parse a decimal string, returning 0 on failure.
 
@@ -316,25 +323,41 @@ _WELL_KNOWN_ACCOUNTS = {
 }
 
 
+def _by_bare_name(db: Session, same_name):
+    """The account a name with no parent path means. The list import keeps
+    a sub-account under its own short name, so a top-level "Insurance" and an
+    "AP:Insurance" sub-account are both named "Insurance"; a line naming the
+    top-level one took whichever the database returned first, and could post
+    an expense to the payables sub-account in silence. A bare name is the
+    top-level account; with none, the only account of that name; with
+    several sub-accounts and no top-level one, nothing (refused, not
+    guessed)."""
+    matches = db.query(Account).filter(same_name).order_by(Account.id).all()
+    top_level = [acct for acct in matches if acct.parent_id is None]
+    if top_level:
+        return top_level[0]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def _find_account(db: Session, name: str) -> Account:
     """Find an account by name with fallback strategies.
 
     1. Exact name match
     2. Case-insensitive name match
     3. Well-known account name → account number mapping
+    4. "Parent:Child" path
     """
     if not name:
         return None
 
-    # 1. Exact match
-    acct = db.query(Account).filter(Account.name == name).first()
-    if acct:
-        return acct
-
-    # 2. Case-insensitive match
-    acct = db.query(Account).filter(Account.name.ilike(name)).first()
-    if acct:
-        return acct
+    # 1. Exact match, then 2. case-insensitive (an equality, not ILIKE: a
+    # "_" or "%" in the name is a character, not a wildcard)
+    for same_name in (Account.name == name, func.lower(Account.name) == name.lower()):
+        acct = _by_bare_name(db, same_name)
+        if acct:
+            return acct
 
     # 3. Well-known name → account number fallback
     acct_num = _WELL_KNOWN_ACCOUNTS.get(name.lower().strip())
@@ -460,12 +483,8 @@ def import_classes(db: Session, rows: list) -> dict:
                 sp.rollback()
                 continue
 
-            # QuickBooks flags inactive list entries with HIDDEN=Y, which is
-            # what archived means here: kept on historical rows, absent from
-            # entry-form dropdowns. Missing column -> "" -> active.
-            hidden = row.get("HIDDEN", "").strip().upper() in ("Y", "YES", "TRUE")
-
-            db.add(TxnClass(name=name, is_archived=hidden))
+            # an inactive class is what archived means here (_hidden)
+            db.add(TxnClass(name=name, is_archived=_hidden(row)))
             db.flush()
             sp.commit()
             imported += 1
@@ -499,6 +518,10 @@ def import_accounts(db: Session, rows: list) -> dict:
     # {account_id: source_name} — track which IIF row first set an OBAMOUNT so
     # we can warn on collisions.
     ob_first_source: dict = {}
+    # Accounts QuickBooks has inactive, made inactive once the whole list is
+    # in: an inactive account takes no sub-accounts, and its sub-accounts
+    # come after it in the file.
+    hidden_accounts: list = []
 
     # Sort so parents come before children (fewer colons first)
     rows.sort(key=lambda r: r.get("NAME", "").count(":"))
@@ -667,6 +690,8 @@ def import_accounts(db: Session, rows: list) -> dict:
                 else:
                     ob_map[acct.id] = obamount
                     ob_first_source[acct.id] = full_name
+            if _hidden(row):
+                hidden_accounts.append(acct)
             sp.commit()
             imported += 1
 
@@ -705,6 +730,12 @@ def import_accounts(db: Session, rows: list) -> dict:
                 + ". Enter any that are real as an opening balance by hand"
             )
         warnings.append(text + ".")
+
+    # Only accounts this import created: one the chart already had keeps
+    # whatever it is.
+    for acct in hidden_accounts:
+        acct.is_active = False
+    db.flush()
 
     # Build a single opening-balance journal entry from OBAMOUNT values
     # (dropping any that summed to exactly zero after merging).
@@ -844,7 +875,7 @@ def _customer_fields(row: dict) -> dict:
         # a customer QuickBooks marks non-taxable stays so (#864); a row
         # that says nothing is taxable, as before
         is_taxable=row.get("TAXABLE", "").strip().upper() != "N",
-        is_active=True,
+        is_active=not _hidden(row),
     )
     if a["country"]:
         fields["bill_country"] = a["country"]
@@ -918,6 +949,10 @@ def import_customers(db: Session, rows: list, sub_customers: bool = False) -> di
                     db.flush()
                 else:
                     _customer, _job = resolve_customer_and_job(db, name)
+                    # a new job, as find_job above said; its customer
+                    # stays as it is
+                    if _job is not None and _hidden(row):
+                        _job.is_active = False
                 sp.commit()
                 imported += 1
                 continue
@@ -953,7 +988,7 @@ def _vendor_fields(row: dict) -> dict:
         **({"country": a["country"]} if a["country"] else {}),
         terms=row.get("TERMS", "").strip() or "Net 30",
         tax_id=row.get("TAXID", "").strip() or None,
-        is_active=True,
+        is_active=not _hidden(row),
     )
 
 
@@ -1028,7 +1063,7 @@ def import_items(db: Session, rows: list) -> dict:
                 rate=_parse_decimal(row.get("PRICE", "")),
                 income_account_id=income_account_id,
                 is_taxable=(taxable == "Y"),
-                is_active=True,
+                is_active=not _hidden(row),
                 # QuickBooks' discount item takes a negative price (#639)
                 allows_negative_price=(iif_type == "DISC"),
             )

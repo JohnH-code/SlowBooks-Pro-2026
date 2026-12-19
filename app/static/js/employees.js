@@ -62,7 +62,7 @@ const EmployeesPage = {
         const stateList = '<datalist id="state-codes">' + states.map(x => `<option value="${x.code}">${escapeHtml(x.name)} — ${escapeHtml(x.summary)}</option>`).join('') + '</datalist>';
         const groupOpts = '<option value="">— none —</option>' + groups.map(g => `<option value="${g.id}" ${String(g.id) === String(emp.employee_group_id || '') ? 'selected' : ''}>${escapeHtml(g.name)}</option>`).join('');
         openModal(id ? 'Edit Employee' : 'Add Employee', `
-            <form onsubmit="EmployeesPage.save(event, ${id})">
+            <form onsubmit="EmployeesPage.save(event, ${id})" data-amount-form>
                 <div class="form-grid">
                     <div class="form-group"><label>First Name *</label>
                         <input name="first_name" required value="${escapeHtml(emp.first_name)}"></div>
@@ -78,9 +78,9 @@ const EmployeesPage = {
                             <option value="salary" ${emp.pay_type==='salary'?'selected':''}>Salary</option>
                         </select></div>
                     <div class="form-group"><label>Pay Rate</label>
-                        <input name="pay_rate" type="number" step="0.01" min="0" value="${emp.pay_rate}"></div>
+                        <input name="pay_rate" class="money" type="number" step="any" value="${emp.pay_rate}"></div>
                     <div class="form-group"><label>${Terms.text('Job cost rate ($/hr)')}</label>
-                        <input name="cost_rate" type="number" step="0.01" value="${emp.cost_rate ?? ''}" placeholder="blank = pay rate (salary ÷ 2080)" title="${Terms.text('Loaded hourly cost used when time posts to a job')}"></div>
+                        <input name="cost_rate" class="money" type="number" step="any" value="${emp.cost_rate ?? ''}" placeholder="blank = pay rate (salary ÷ 2080)" title="${Terms.text('Loaded hourly cost used when time posts to a job')}"></div>
                     <div class="form-group"><label>Burden %</label>
                         <input name="burden_pct" type="number" step="0.01" value="${emp.burden_pct ?? ''}" placeholder="blank = Labor cost type's" title="Overrides the labor cost type's burden % for this employee"></div>
                     <div class="form-group"><label>Benefit group</label>
@@ -108,7 +108,7 @@ const EmployeesPage = {
                     <div class="form-group"><label>State W-4 allowances</label>
                         <input name="state_allowances" type="number" min="0" step="1" value="${emp.state_allowances ?? 0}" title="Exemptions claimed on the state certificate (IL-W-4 line 1, MI-W4, VA-4 …)"></div>
                     <div class="form-group"><label>Extra state withholding ($/period)</label>
-                        <input name="state_extra_withholding" type="number" step="0.01" value="${emp.state_extra_withholding ?? 0}"></div>
+                        <input name="state_extra_withholding" class="money" type="number" step="any" value="${emp.state_extra_withholding ?? 0}"></div>
                     <div class="form-group"><label>Elected state rate (%)</label>
                         <input name="state_rate_override" type="number" step="0.1" value="${emp.state_rate_override ?? ''}" placeholder="Arizona A-4 only" title="Percentage-election states (Arizona): the rate the employee chose"></div>
                     <div class="form-group"><label>Local tax rate (%)</label>
@@ -132,13 +132,13 @@ const EmployeesPage = {
                         <label><input name="multiple_jobs" type="checkbox" ${emp.multiple_jobs ? 'checked' : ''}> Multiple Jobs / Spouse Works</label>
                     </div>
                     <div class="form-group"><label>Dependents Amount ($)</label>
-                        <input name="dependents_amount" type="number" step="0.01" value="${emp.dependents_amount || 0}"></div>
+                        <input name="dependents_amount" class="money" type="number" step="any" value="${emp.dependents_amount || 0}"></div>
                     <div class="form-group"><label>Other Income Annual ($)</label>
-                        <input name="other_income_annual" type="number" step="0.01" value="${emp.other_income_annual || 0}"></div>
+                        <input name="other_income_annual" class="money" type="number" step="any" value="${emp.other_income_annual || 0}"></div>
                     <div class="form-group"><label>Deductions Annual ($)</label>
-                        <input name="deductions_annual" type="number" step="0.01" value="${emp.deductions_annual || 0}"></div>
+                        <input name="deductions_annual" class="money" type="number" step="any" value="${emp.deductions_annual || 0}"></div>
                     <div class="form-group"><label>Extra Withholding ($)</label>
-                        <input name="extra_withholding" type="number" step="0.01" value="${emp.extra_withholding || 0}"></div>
+                        <input name="extra_withholding" class="money" type="number" step="any" value="${emp.extra_withholding || 0}"></div>
                 </div>
 
                 <h4>Address</h4>
@@ -162,7 +162,7 @@ const EmployeesPage = {
 
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-                    <button type="submit" class="btn btn-primary">${id ? 'Update' : 'Add'} Employee</button>
+                    <button type="submit" class="btn btn-primary">Save Employee</button>
                 </div>
             </form>`);
     },
@@ -191,7 +191,7 @@ const EmployeesPage = {
             else { await API.post('/employees', data); toast('Employee added'); }
             closeModal();
             App.navigate('#/employees');
-        } catch (err) { toast(err.message, 'error'); }
+        } catch (err) { AmountProblem.show(e.target, err); toast(err.message, 'error'); }
     },
 
     // The dialog's teaching lines, behind one tortoise beside its first
@@ -206,7 +206,7 @@ const EmployeesPage = {
             { name: 'E-Verify', id: `emp-everify-hint-${id}`, text: 'Record-keeping only — submit cases via the federal E-Verify portal.' },
             {
                 name: 'Opening YTD', id: `emp-opening-hint-${id}`,
-                text: `What the old payroll paid this year before the first SlowBooks pay run, quarter by quarter,
+                text: `What the old payroll paid this year before the first SlowBooks Pro pay run, quarter by quarter,
                     through the day before it (a May switch fills Q1 and Q2 to date). Enter the old system's
                     taxable wages too: the Social Security, Medicare, FUTA and SUTA wage bases start from them.
                     No journal entry is made: the old system booked that payroll.`,
@@ -251,37 +251,37 @@ const EmployeesPage = {
 
                 <hr>
                 <h4>Portal Access</h4>
-                <div id="emp-portal-section-${id}">
+                <div id="emp-portal-section-${id}" class="emp-section">
                     <p>Loading portal token…</p>
                 </div>
 
                 <hr>
                 <h4>E-Verify</h4>
-                <div id="emp-everify-section-${id}">
+                <div id="emp-everify-section-${id}" class="emp-section">
                     <p>Loading E-Verify…</p>
                 </div>
 
                 <hr>
                 <h4>YTD Totals</h4>
-                <div id="emp-ytd-section-${id}">
+                <div id="emp-ytd-section-${id}" class="emp-section">
                     <p>Loading YTD totals…</p>
                 </div>
 
                 <hr>
                 <h4>Opening YTD</h4>
-                <div id="emp-opening-section-${id}">
+                <div id="emp-opening-section-${id}" class="emp-section">
                     <p>Loading opening balance…</p>
                 </div>
 
                 <hr>
                 <h4>Bank Accounts</h4>
-                <div id="emp-bank-section-${id}">
+                <div id="emp-bank-section-${id}" class="emp-section">
                     <p>Loading bank accounts…</p>
                 </div>
 
                 <hr>
                 <h4>Documents</h4>
-                <div id="emp-docs-section-${id}">
+                <div id="emp-docs-section-${id}" class="emp-section">
                     <p>Loading documents…</p>
                 </div>
             </div>`;
@@ -366,7 +366,7 @@ const EmployeesPage = {
                     <textarea name="notes" rows="3" placeholder="Internal note (e.g. photo match received, TNC contested)">${escapeHtml(data.notes || '')}</textarea></div>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save</button>
+                    <button type="submit" class="btn btn-primary">Save E-Verify Case</button>
                 </div>
             </form>`);
     },
@@ -476,7 +476,7 @@ const EmployeesPage = {
         // a page with outbound links. The actual portal claim flow swaps the
         // token for an HttpOnly cookie on first hit, so the exposure window
         // is one request. Still worth the heads-up in the mailto body.
-        const subject = encodeURIComponent('Your SlowBooks employee portal link');
+        const subject = encodeURIComponent('Your SlowBooks Pro employee portal link');
         const body = encodeURIComponent(
             'Hi,\n\nUse the link below to access your pay stubs, W-4, and ' +
             'time-off requests:\n\n' + url + '\n\nThe link is personal — please ' +
@@ -583,7 +583,7 @@ const EmployeesPage = {
         const q = n ? `Q${n} ` : '';
         // the inputs size to their cells (.opening-states): seven fixed
         // 90px ones made the quarter wider than the dialog (W-36)
-        const num = (k, label) => `<input type="number" step="0.01" min="0" data-k="${k}" value="${st[k] ?? ''}" aria-label="${escapeHtml(q + (st.state ? st.state + ' ' : '') + label)}">`;
+        const num = (k, label) => `<input type="number" class="money" step="any" data-k="${k}" value="${st[k] ?? ''}" aria-label="${escapeHtml(q + (st.state ? st.state + ' ' : '') + label)}">`;
         return `<tr data-opening-state>
             <td><input data-k="state" maxlength="2" value="${escapeHtml(st.state || '')}" style="text-transform:uppercase" aria-label="${q}State"></td>
             ${EmployeesPage.OPENING_STATE_FIELDS.map(([k, label]) => `<td>${num(k, label)}</td>`).join('')}
@@ -595,7 +595,7 @@ const EmployeesPage = {
         b = b || {};
         const opts = (EmployeesPage._openingCodes || []).map(c =>
             `<option value="${c.id}"${c.id === b.benefit_code_id ? ' selected' : ''}>${escapeHtml(c.code)} — ${escapeHtml(c.name)}</option>`).join('');
-        const num = (k) => `<input type="number" step="0.01" min="0" data-k="${k}" value="${b[k] ?? ''}" style="width:90px">`;
+        const num = (k) => `<input type="number" class="money" step="any" data-k="${k}" value="${b[k] ?? ''}" style="width:90px">`;
         return `<tr data-opening-benefit>
             <td><select data-k="benefit_code_id" aria-label="Benefit code">${opts}</select></td>
             <td>${num('employee_amount')}</td><td>${num('employer_amount')}</td>
@@ -623,7 +623,7 @@ const EmployeesPage = {
         const hidden = `<span class="visually-hidden">Q${n} </span>`;
         const fields = EmployeesPage.OPENING_FIELDS.map(([k, label]) => `
             <div class="form-group"><label for="emp-opening-${id}-q${n}-${k}">${hidden}${escapeHtml(label)}</label>
-                <input id="emp-opening-${id}-q${n}-${k}" type="number" step="0.01" min="0" data-k="${k}" value="${q[k] ?? ''}"></div>`).join('');
+                <input id="emp-opening-${id}-q${n}-${k}" type="number" class="money" step="any" data-k="${k}" value="${q[k] ?? ''}"></div>`).join('');
         const heads = EmployeesPage.OPENING_STATE_FIELDS.map(([, label]) => `<th scope="col">${escapeHtml(label)}</th>`).join('');
         return `<fieldset data-opening-quarter="${n}" style="margin:6px 0;border:1px solid var(--panel-border);border-radius:4px;padding:6px 10px">
             <legend style="font-size:12px;font-weight:600">Q${n} (${months})</legend>
@@ -648,7 +648,7 @@ const EmployeesPage = {
             ? `<p id="emp-opening-lock-${id}" style="color:var(--text-warning);font-size:12px;margin:0 0 6px 0">Locked: a pay run dated ${escapeHtml(data.first_pay_date)} is processed; changes are corrections with a reason, and As of stays before that run.</p>`
             : '';
         return `
-            <form onsubmit="EmployeesPage.saveOpening(event, ${id})" data-opening-form="${id}">
+            <form onsubmit="EmployeesPage.saveOpening(event, ${id})" data-opening-form="${id}" data-amount-form>
                 ${lock}
                 <div class="form-grid">
                     <div class="form-group"><label>Year</label>
@@ -673,7 +673,7 @@ const EmployeesPage = {
                 <div id="emp-opening-error-${id}" role="alert" style="color:var(--danger);font-size:12px;margin-top:6px"></div>
                 <div class="form-actions">
                     ${data.opening ? `<button type="button" data-destructive class="btn btn-danger" onclick="EmployeesPage.deleteOpening(${id}, ${year})">Delete</button>` : ''}
-                    <button type="submit" class="btn btn-primary">Save opening balance</button>
+                    <button type="submit" class="btn btn-primary">Save Opening Balance</button>
                 </div>
             </form>`;
     },
@@ -698,6 +698,8 @@ const EmployeesPage = {
     async saveOpening(e, id) {
         e.preventDefault();
         const f = e.target;
+        // a figure finer than a cent, or a minus, at its box (#1442)
+        if (AmountProblem.rows(f, f.querySelectorAll('input.money[data-k]'))) return;
         const r = EmployeesPage._openingReason(id);
         if (!r.ok) return;
         const body = { year: parseInt(f.year.value), as_of: f.as_of.value, quarters: [], benefits: [] };
@@ -736,8 +738,11 @@ const EmployeesPage = {
             EmployeesPage._loadOpening(id, body.year);
             EmployeesPage._loadYTD(id);
         } catch (err) {
+            // a refused figure is said by the shared AmountProblem (#1442),
+            // at its box or on the form's own line; anything else here
+            const shown = AmountProblem.show(f, err);
             const el = document.getElementById(`emp-opening-error-${id}`);
-            if (el) el.textContent = err.message;
+            if (el) el.textContent = shown ? '' : err.message;
             toast(err.message, 'error');
         }
     },
@@ -760,32 +765,102 @@ const EmployeesPage = {
         }
     },
 
+    _formatDepositSplit(acct) {
+        const dt = acct.deposit_type || 'full';
+        const dv = Number(acct.deposit_value || 0);
+        const ord = acct.priority ? ` <span class="text-muted">(#${acct.priority})</span>` : '';
+        if (dt === 'full') return 'Entire check (100%)';
+        if (dt === 'remainder') return 'Balance remaining';
+        if (dt === 'fixed') {
+            return dv > 0
+                ? `Fixed: ${formatCurrency(dv)} / check${ord}`
+                : '<span class="badge badge-denied">Fixed &mdash; needs amount</span>';
+        }
+        if (dt === 'percent') {
+            return dv > 0
+                ? `${dv.toFixed(2)}% of check${ord}`
+                : '<span class="badge badge-denied">Percent &mdash; needs %</span>';
+        }
+        return escapeHtml(dt);
+    },
+
+    _syncBankSplitFields(prefix, id) {
+        const sel = document.getElementById(`${prefix}-deposit-${id}`);
+        const valWrap = document.getElementById(`${prefix}-value-wrap-${id}`);
+        const prioWrap = document.getElementById(`${prefix}-prio-wrap-${id}`);
+        const lbl = document.getElementById(`${prefix}-value-label-${id}`);
+        const inp = document.getElementById(`${prefix}-value-${id}`);
+        if (!sel || !valWrap || !lbl || !inp) return;
+        const dt = sel.value;
+        const show = dt === 'fixed' || dt === 'percent';
+        valWrap.style.display = show ? '' : 'none';
+        if (prioWrap) prioWrap.style.display = show ? '' : 'none';
+        // the edit form's fields are named apart from the add form's below
+        // it, which is in the same window (the field-name sweep)
+        const whose = prefix === 'ebank' ? "This Account's " : '';
+        if (dt === 'percent') {
+            lbl.textContent = whose + 'Percentage of Net Pay (%)';
+            inp.placeholder = 'e.g. 10';
+        } else {
+            lbl.textContent = whose + 'Fixed Amount per Check ($)';
+            inp.placeholder = 'e.g. 150.00';
+        }
+    },
+
     async _loadBankAccounts(id) {
         const el = document.getElementById(`emp-bank-section-${id}`);
         if (!el) return;
         try {
             const accounts = await API.get(`/employees/${id}/bank-accounts`);
+            EmployeesPage._bankAccountsCache = EmployeesPage._bankAccountsCache || {};
+            EmployeesPage._bankAccountsCache[id] = accounts;
             let html = '';
             if (accounts.length === 0) {
                 html = '<p class="text-muted">No bank accounts on file.</p>';
             } else {
                 html = `<table>
-                    <thead><tr><th scope="col">Nickname</th><th scope="col">Kind</th><th scope="col">Account</th><th scope="col">Deposit Type</th><th scope="col">Actions</th></tr></thead>
+                    <thead><tr><th scope="col">Nickname</th><th scope="col">Kind</th><th scope="col">Account</th><th scope="col">Deposit Split</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
                     <tbody>`;
                 for (const acct of accounts) {
+                    const last4 = acct.account_last_four || acct.last_four || '????';
                     html += `<tr>
-                        <td>${escapeHtml(acct.nickname || '')}</td>
-                        <td>${escapeHtml(acct.kind || acct.account_kind || '')}</td>
-                        <td>••••${escapeHtml(acct.last_four || '')}</td>
-                        <td>${escapeHtml(acct.deposit_type || '')}</td>
+                        <td>${escapeHtml(acct.nickname || '—')}</td>
+                        <td style="text-transform:capitalize">${escapeHtml(acct.kind || acct.account_kind || '')}</td>
+                        <td>••••${escapeHtml(last4)}</td>
+                        <td>${EmployeesPage._formatDepositSplit(acct)}</td>
+                        <td>${acct.is_active === false ? '<span class="badge badge-draft">Inactive</span>' : '<span class="badge badge-paid">Active</span>'}</td>
                         <td class="actions">
-                            <button data-destructive class="btn btn-sm btn-danger" onclick="EmployeesPage._deleteBankAccount(${id}, ${acct.id})">Delete</button>
+                            <button data-write class="btn btn-sm btn-secondary" onclick="EmployeesPage._showEditBankForm(${id}, ${acct.id})">Edit</button>
+                            <button data-destructive data-write class="btn btn-sm btn-danger" onclick="EmployeesPage._deleteBankAccount(${id}, ${acct.id})">Delete</button>
                         </td>
                     </tr>`;
                 }
                 html += '</tbody></table>';
             }
             html += `
+                <div id="emp-bank-edit-${id}" style="display:none;margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:6px;">
+                    <input type="hidden" id="ebank-id-${id}">
+                    <div class="form-grid">
+                        <div class="form-group"><label>This Account's Nickname</label>
+                            <input id="ebank-nickname-${id}"></div>
+                        <div class="form-group"><label>This Account's Deposit Type</label>
+                            <select id="ebank-deposit-${id}" onchange="EmployeesPage._syncBankSplitFields('ebank', ${id})">
+                                <option value="full">Entire Check (100%)</option>
+                                <option value="fixed">Fixed Dollar Amount ($)</option>
+                                <option value="percent">Percentage of Check (%)</option>
+                                <option value="remainder">Balance Remaining</option>
+                            </select></div>
+                        <div class="form-group" id="ebank-value-wrap-${id}" style="display:none"><label id="ebank-value-label-${id}">This Account's Fixed Amount per Check ($)</label>
+                            <input id="ebank-value-${id}" type="number" step="any" placeholder="e.g. 150.00"></div>
+                        <div class="form-group" id="ebank-prio-wrap-${id}" style="display:none"><label>Split Order</label>
+                            <input id="ebank-prio-${id}" type="number" step="1" min="1" placeholder="1, 2, 3…"></div>
+                        <div class="form-group"><label><input id="ebank-active-${id}" type="checkbox" checked> Active</label></div>
+                    </div>
+                    <div class="form-actions">
+                        <button class="btn btn-secondary btn-sm" onclick="document.getElementById('emp-bank-edit-${id}').style.display='none'">Cancel</button>
+                        <button class="btn btn-primary btn-sm" onclick="EmployeesPage._updateBankAccount(${id})">Save Split</button>
+                    </div>
+                </div>
                 <button class="btn btn-sm btn-secondary" style="margin-top:8px" onclick="EmployeesPage._showAddBankForm(${id})">+ Add Bank Account</button>
                 <div id="emp-bank-form-${id}" style="display:none;margin-top:12px">
                     <div class="form-grid">
@@ -801,11 +876,16 @@ const EmployeesPage = {
                         <div class="form-group"><label>Account Number</label>
                             <input id="bank-account-${id}"></div>
                         <div class="form-group"><label>Deposit Type</label>
-                            <select id="bank-deposit-${id}">
-                                <option value="full">Full</option>
-                                <option value="fixed_amount">Fixed Amount</option>
-                                <option value="percentage">Percentage</option>
+                            <select id="bank-deposit-${id}" onchange="EmployeesPage._syncBankSplitFields('bank', ${id})">
+                                <option value="full">Entire Check (100%)</option>
+                                <option value="fixed">Fixed Dollar Amount ($)</option>
+                                <option value="percent">Percentage of Check (%)</option>
+                                <option value="remainder">Balance Remaining</option>
                             </select></div>
+                        <div class="form-group" id="bank-value-wrap-${id}" style="display:none"><label id="bank-value-label-${id}">Fixed Amount per Check ($)</label>
+                            <input id="bank-value-${id}" type="number" step="any" placeholder="e.g. 150.00"></div>
+                        <div class="form-group" id="bank-prio-wrap-${id}" style="display:none"><label>Split Order (optional)</label>
+                            <input id="bank-prio-${id}" type="number" step="1" min="1" placeholder="Auto (1, 2, 3…)"></div>
                     </div>
                     <div class="form-actions">
                         <button class="btn btn-secondary btn-sm" onclick="document.getElementById('emp-bank-form-${id}').style.display='none'">Cancel</button>
@@ -820,7 +900,49 @@ const EmployeesPage = {
 
     _showAddBankForm(id) {
         const formEl = document.getElementById(`emp-bank-form-${id}`);
-        if (formEl) formEl.style.display = 'block';
+        if (formEl) {
+            formEl.style.display = 'block';
+            EmployeesPage._syncBankSplitFields('bank', id);
+        }
+    },
+
+    _showEditBankForm(empId, acctId) {
+        const list = (EmployeesPage._bankAccountsCache && EmployeesPage._bankAccountsCache[empId]) || [];
+        const acct = list.find(a => a.id === acctId);
+        if (!acct) return;
+        document.getElementById(`ebank-id-${empId}`).value = acct.id;
+        document.getElementById(`ebank-nickname-${empId}`).value = acct.nickname || '';
+        document.getElementById(`ebank-deposit-${empId}`).value = acct.deposit_type || 'full';
+        document.getElementById(`ebank-value-${empId}`).value = Number(acct.deposit_value || 0) > 0 ? Number(acct.deposit_value).toFixed(2) : '';
+        document.getElementById(`ebank-prio-${empId}`).value = acct.priority || '';
+        document.getElementById(`ebank-active-${empId}`).checked = acct.is_active !== false;
+        document.getElementById(`emp-bank-edit-${empId}`).style.display = 'block';
+        EmployeesPage._syncBankSplitFields('ebank', empId);
+    },
+
+    async _updateBankAccount(empId) {
+        const acctId = parseInt(document.getElementById(`ebank-id-${empId}`).value, 10);
+        const nickname = document.getElementById(`ebank-nickname-${empId}`).value;
+        const deposit_type = document.getElementById(`ebank-deposit-${empId}`).value;
+        const rawVal = parseFloat(document.getElementById(`ebank-value-${empId}`).value);
+        const rawPrio = parseInt(document.getElementById(`ebank-prio-${empId}`).value, 10);
+        const is_active = document.getElementById(`ebank-active-${empId}`).checked;
+        if (deposit_type === 'fixed' && !(rawVal > 0)) { toast('Enter a fixed dollar amount greater than $0.00', 'error'); return; }
+        if (deposit_type === 'percent' && (!(rawVal > 0) || rawVal > 100)) { toast('Enter a percentage between 0.01% and 100%', 'error'); return; }
+        const payload = {
+            nickname,
+            deposit_type,
+            deposit_value: (deposit_type === 'fixed' || deposit_type === 'percent') ? rawVal : 0,
+            is_active,
+        };
+        if (Number.isFinite(rawPrio) && rawPrio > 0) payload.priority = rawPrio;
+        try {
+            await API.put(`/employees/${empId}/bank-accounts/${acctId}`, payload);
+            toast('Direct-deposit split updated');
+            EmployeesPage._loadBankAccounts(empId);
+        } catch (err) {
+            toast(err.message, 'error');
+        }
     },
 
     async _saveBankAccount(id) {
@@ -829,10 +951,23 @@ const EmployeesPage = {
         const routing_number = document.getElementById(`bank-routing-${id}`).value;
         const account_number = document.getElementById(`bank-account-${id}`).value;
         const deposit_type = document.getElementById(`bank-deposit-${id}`).value;
+        const rawVal = parseFloat(document.getElementById(`bank-value-${id}`).value);
+        const rawPrio = parseInt(document.getElementById(`bank-prio-${id}`).value, 10);
         if (!routing_number || routing_number.length !== 9) { toast('Routing number must be 9 digits', 'error'); return; }
         if (!account_number) { toast('Account number is required', 'error'); return; }
+        if (deposit_type === 'fixed' && !(rawVal > 0)) { toast('Enter a fixed dollar amount greater than $0.00', 'error'); return; }
+        if (deposit_type === 'percent' && (!(rawVal > 0) || rawVal > 100)) { toast('Enter a percentage between 0.01% and 100%', 'error'); return; }
+        const payload = {
+            nickname,
+            account_kind,
+            routing_number,
+            account_number,
+            deposit_type,
+            deposit_value: (deposit_type === 'fixed' || deposit_type === 'percent') ? rawVal : 0,
+        };
+        if (Number.isFinite(rawPrio) && rawPrio > 0) payload.priority = rawPrio;
         try {
-            await API.post(`/employees/${id}/bank-accounts`, { nickname, account_kind, routing_number, account_number, deposit_type });
+            await API.post(`/employees/${id}/bank-accounts`, payload);
             toast('Bank account added');
             EmployeesPage._loadBankAccounts(id);
         } catch (err) {

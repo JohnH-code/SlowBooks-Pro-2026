@@ -64,6 +64,7 @@ const ScanHelper = {
     },
 
     async wire(applyCallback, applyField, fieldTargets) {
+        this._scanGen++;  // a new form: a scan still reading for the last one is dropped
         this._applyField = applyField || null;
         this._fieldTargets = fieldTargets || null;
         const btn = $('#scan-btn');
@@ -96,8 +97,9 @@ const ScanHelper = {
     _scanGen: 0,
 
     async scan(file, applyCallback) {
-        // a scan the form was cleared or closed during is dropped when it
-        // comes back, not written into the form that replaced it
+        // A scan the form was closed or cancelled during is dropped when it
+        // comes back (its stored image deleted), not written into whatever
+        // form is open by then.
         const gen = ++this._scanGen;
         const btn = $('#scan-btn');
         const statusEl = $('#scan-status');
@@ -108,7 +110,7 @@ const ScanHelper = {
         try {
             let resp;
             try { resp = await fetch('/api/ocr/receipt', { method: 'POST', body: fd }); }
-            catch (err) { throw new Error("SlowBooks isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
+            catch (err) { throw new Error("SlowBooks Pro isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
             if (!resp.ok) throw new Error(await API.responseError(resp, 'Scan failed'));
             const result = await resp.json();
             if (gen !== this._scanGen) {

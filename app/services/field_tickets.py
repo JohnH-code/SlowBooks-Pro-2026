@@ -1163,7 +1163,7 @@ def _locked_for_good(db: Session, on: Optional[date]) -> bool:
     closing = get_closing_date(db)
     if on is None or closing is None or on > closing:
         return False
-    # John's build: without a password the closed period may only warn
+    # without a password the closed period may only warn (Settings)
     return locked_for_good(db)
 
 

@@ -3,9 +3,29 @@
  * fetch() layer.
  */
 const API = {
+    // Requests under way, and what waits for there to be none (idle):
+    // Ctrl+Enter in an open picker (combobox.js, #1316) saves once the
+    // chosen name's own lookups (an invoice's terms and due date, a
+    // payment's open invoices) have come back.
+    _busy: 0,
+    _idleWaiters: [],
+    busy() { return API._busy > 0; },
+    idle() {
+        if (!API.busy()) return Promise.resolve();
+        return new Promise(resolve => API._idleWaiters.push(resolve));
+    },
     // readOnly: a POST or PUT that changes nothing in the books (a preview,
     // a dry run) — it is not announced, so no open report runs again.
     async request(method, path, body = null, headers = null, readOnly = false) {
+        API._busy += 1;
+        try {
+            return await API._send(method, path, body, headers, readOnly);
+        } finally {
+            API._busy -= 1;
+            if (!API._busy) API._idleWaiters.splice(0).forEach(resolve => resolve());
+        }
+    },
+    async _send(method, path, body = null, headers = null, readOnly = false) {
         // Set when a change refused for the closing date is sent again with
         // the override password the person typed. Used for that one change
         // only: never kept, never logged.
@@ -33,7 +53,7 @@ const API = {
             } catch (err) {
                 // The browser's bare "Failed to fetch" means the local server is
                 // gone (desktop shell still showing the page). Say so.
-                throw new Error("SlowBooks isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro.");
+                throw new Error("SlowBooks Pro isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro.");
             }
             if (res.status === 401 && window.SlowbooksAuth) {
                 // Session expired, never authed, or fresh install -- let auth.js
@@ -69,9 +89,9 @@ const API = {
                 // password set, no header comes back and nothing is asked.
                 const override = res.status === 403 && res.headers && typeof res.headers.get === 'function'
                     ? res.headers.get('X-Closing-Date-Override') : null;
-                // John's build: no password set and the company warns, as
-                // QuickBooks does: ask, and send the same change again marked
-                // as answered. Cancel keeps the refusal.
+                // No password set and the company warns (Settings → Closing
+                // Date → Without a password): ask, and send the same change
+                // again marked as answered. Cancel keeps the refusal.
                 if (override === 'confirm' && !closingPassword) {
                     const ok = await API.askClosingDateConfirm(message);
                     if (ok) { closingPassword = 'confirm'; continue; }
@@ -148,12 +168,16 @@ const API = {
             }
         } catch (e) { /* no channel: this window still hears its own */ }
     },
-    // The closed-period warning (John's build), one at a time like the
-    // password dialog. A plain confirm(): the desktop app shows it as a Mac
-    // alert, a browser as its own.
+    // The closed-period warning, one at a time like the
+    // password dialog. A plain confirm(): the desktop app and the browser
+    // each show their own.
     askClosingDateConfirm(message) {
+        // The refusal's second sentence ("The change was not saved: ...")
+        // is for a caller that cannot confirm; the person here can, so the
+        // dialog gives the date and asks.
+        const dated = String(message).split(' The change was not saved:')[0];
         const ask = () => Promise.resolve(window.confirm(
-            `${message}\n\nSave the change anyway?`));
+            `${dated}\n\nSave the change anyway?`));
         const next = API._closingPromptChain.then(ask, ask);
         API._closingPromptChain = next.catch(() => {});
         return next;
