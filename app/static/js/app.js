@@ -1231,7 +1231,7 @@ const App = {
         'BillingSchedulePage.edit', 'BillingSchedulePage.remove', 'BillingSchedulePage.complete', 'BillingSchedulePage.reopen', 'BillingSchedulePage.invoice',
         'SalesReceiptsPage.void', 'CreditMemosPage.void', 'CreditMemosPage.showApply',
         'CreditMemosPage.doApply', 'PaymentsPage.void', 'PaymentsPage.doVoid', 'PaymentsPage.showApplyCredit', 'DepositsPage.voidDeposit',
-        'DepositsPage.makeDeposit', 'DepositsPage.editDeposit', 'DepositsPage.saveEdit', 'DepositsPage.addOtherRow', 'DepositsPage.addOtherLine', 'DepositsPage.removeOtherLine', 'JournalPage.editEntry',
+        'DepositsPage.makeDeposit', 'DepositsPage.editDeposit', 'DepositsPage.saveEdit', 'DepositsPage.addOtherRow', 'JournalPage.editEntry',
         'BillsPage.void', 'BillsPage.voidBillPayment', 'BillsPage.saveNumber', 'BillsPage.uploadAttachment',
         'BillsPage.deleteAttachment', 'BillsPage.showPayForm', 'BillsPage.saveLienWaiver', 'BillsPage.toggleHold', 'BillsPage.confirmHold', 'VendorCreditsPage.void', 'VendorCreditsPage.showApply',
         'VendorCreditsPage.doApply', 'PurchaseOrdersPage.convertToBill', 'PurchaseOrdersPage.doConvert',

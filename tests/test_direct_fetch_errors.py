@@ -55,7 +55,7 @@ def test_a_refused_upload_shows_the_servers_sentence(client):
     # charge's (#796); a lien waiver received's signed paper (#1569); a
     # deposit's attachment with the QuickBooks Desktop import and Attach
     # File on the entry screens (John's build)
-    assert len(shown) == 26
+    assert len(shown) == 27
     for path, message in shown.items():
         assert message == "File is required.", path
 

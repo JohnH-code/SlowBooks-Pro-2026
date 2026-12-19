@@ -340,9 +340,7 @@ def test_the_migration_adds_the_columns_and_walks_back(tmp_path):
     cfg.attributes["database_url"] = "sqlite:///" + db.as_posix()
     script = ScriptDirectory.from_config(cfg)
     assert script.get_revision(REVISION).down_revision == "d897a2c4e6f1"
-    assert script.get_heads() == [
-        "a1569c3e7d2b"
-    ]  # lien waivers received, program holds
+    assert script.get_heads() == ["f4a5b6c7d8e0"]  # John's build: its 2.33.0 merge  # lien waivers received, program holds
     command.upgrade(cfg, "d897a2c4e6f1")  # the step below it
     with sqlite3.connect(db) as conn:
         conn.execute(

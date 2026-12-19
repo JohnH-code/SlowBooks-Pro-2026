@@ -41,9 +41,16 @@ def test_every_attachments_box_is_one_it_fits(page, input_id):
 
 
 def test_the_payment_box_fits_too():
-    src = (ROOT / "app/static/js/payment_attachments.js").read_text(encoding="utf-8")
-    assert 'class="record-files-input"' in src
-    assert ".record-files-input" in JS
+    """Since 2.33.0 a payment's and a bill payment's view draw SlowBooks'
+    own Attachments box (#1547, RecordAttachments): its file input's id
+    ends in -attach-file, with the Attach button right after it."""
+    src = (ROOT / "app/static/js/utils.js").read_text(encoding="utf-8")
+    at = src.index("const RecordAttachments = {")
+    box = src[at : at + 1200]
+    assert 'id="${escapeHtml(type)}-attach-file"' in box
+    after = box[box.index("-attach-file") :][:300]
+    assert "<button" in after and "Attach</button>" in after
+    assert '[id$="-attach-file"]' in JS
 
 
 def test_the_button_opens_the_chooser_and_a_choice_attaches():

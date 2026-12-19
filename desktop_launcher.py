@@ -2129,7 +2129,7 @@ class PickerApi:
             except Exception:
                 pass
             win = webview.create_window(
-                (title or "SlowBooks Pro 2026")[:120],
+                (title or PRODUCT_NAME)[:120],
                 f"http://127.0.0.1:{self._port}/?window=page{route}",
                 js_api=self,
                 width=width,
