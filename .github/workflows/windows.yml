@@ -12,6 +12,8 @@ name: Windows
 on:
   push:
     tags: ['v*']
+    # John's build: every push to his build branch builds the Windows installer.
+    branches: ['john-2.33']
   workflow_dispatch:
 
 permissions:
