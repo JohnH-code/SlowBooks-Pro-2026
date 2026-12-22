@@ -48,8 +48,12 @@ OutputDir=.
 OutputBaseFilename=SlowBooksPro-Setup-x64
 Compression=lzma2
 SolidCompression=yes
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+; x64compatible: x64 Windows, and Windows 11 on ARM, which runs x64 programs
+; (Parallels on an Apple-silicon Mac). With plain x64, Setup refused ARM
+; Windows with "This program does not support the version of Windows your
+; computer is running".
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 ; LICENSE section 13: the installer shows the license and requires acceptance.
 LicenseFile=..\..\LICENSE
