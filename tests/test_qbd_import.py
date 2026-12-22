@@ -249,3 +249,24 @@ def test_the_chart_is_quickbooks_own_after_the_import(
     assert names["Checking"].is_active is False
     active = {n for n, a in names.items() if a.is_active}
     assert "Chequing" in active and "Retained Earnings" in active
+
+
+def test_a_zero_pst_line_with_no_account_is_not_the_totals_row():
+    """QuickBooks Canada folds Ontario PST on purchases (code P) into the
+    expense line and writes a 0.00 "PST (ON) on purchases" line with no
+    account after it (Premier Asset Management's insurance bill). That line
+    is not the transaction's totals row."""
+    from app.services.qbd_import import parse_journal
+
+    text = (
+        '"Trans #","Type","Date","Num","Name","Memo","Item","Account","Sales Tax Code","Open Balance","Sales Price","Debit","Credit"\n'
+        '"629","Bill","2026-07-09","A1","SGI Insurance","Policy",,"Accounts Payable",,,,,"12736.44"\n'
+        ',,,,"SGI Insurance","Renewal",,"Insurance","P",,"11793.00","12736.44",""\n'
+        ',,,,"Ministry of Finance (ON)","PST (ON) on purchases","PST (ON) on purchases",,,"0.00","8.00%","0.00",""\n'
+        ',,,,,,,,,"0.00",,"12736.44","12736.44"\n'
+        '"TOTAL",,,,,,,,,,,"12736.44","12736.44"\n'
+    )
+    txns, errors = parse_journal(text)
+    assert errors == []
+    assert len(txns) == 1
+    assert [ln["account"] for ln in txns[0]["lines"]] == ["Accounts Payable", "Insurance"]

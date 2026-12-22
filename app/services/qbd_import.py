@@ -325,6 +325,16 @@ def parse_journal(text: str) -> tuple[list[dict], list[str]]:
         if not account:
             if not (cell(row, "debit") or cell(row, "credit")):
                 continue  # a blank row
+            if (
+                not debit
+                and not credit
+                and (cell(row, "name") or cell(row, "item") or cell(row, "memo"))
+            ):
+                # a tax line that posts nothing: QuickBooks Canada writes
+                # Ontario PST on purchases (code P) folded into the expense
+                # line, then a 0.00 "PST (ON) on purchases" line with no
+                # account. The totals row names nothing.
+                continue
             sd = sum(ln["debit"] for ln in current["lines"])
             sc = sum(ln["credit"] for ln in current["lines"])
             if (debit, credit) != (sd, sc):
