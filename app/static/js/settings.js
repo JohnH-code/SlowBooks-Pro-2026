@@ -954,7 +954,7 @@ const SettingsPage = {
                         <div class="form-group"><label>Tax ID / EIN</label>
                             <input name="company_tax_id" value="${escapeHtml(s.company_tax_id || '')}"></div>
                         <div class="form-group full-width"><label for="bookkeeper-folder">Bookkeeper folder</label>
-                            <input id="bookkeeper-folder" name="bookkeeper_folder" placeholder="e.g. ~/DATA/Alderella/Bookkeeper" aria-describedby="bookkeeper-folder-help" value="${escapeHtml(s.bookkeeper_folder || '')}">
+                            <input id="bookkeeper-folder" name="bookkeeper_folder" placeholder="e.g. ~/DATA/Company/Bookkeeper, or on a Windows server \\\\SERVER\\FileShare\\Accounting\\Company\\Bookkeeper" aria-describedby="bookkeeper-folder-help" value="${escapeHtml(s.bookkeeper_folder || '')}">
                             <div id="bookkeeper-folder-help" style="font-size:10px; color:var(--text-muted); margin-top:4px;">Where the agent bookkeeper leaves what it prepared (its "To review" folder) for the Bookkeeper Inbox. Blank: no inbox.</div></div>
                         ${s.company_type === 'construction' ? `<div class="form-group"><label for="company-license">Contractor license #</label>
                             <input id="company-license" name="company_license" aria-describedby="company-license-help" value="${escapeHtml(s.company_license || '')}"></div>

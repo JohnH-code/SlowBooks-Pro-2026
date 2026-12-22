@@ -44,6 +44,7 @@
 # and this route finds the vendor and the accounts, saying which it can't.
 # ============================================================================
 
+import sys
 import json
 import mimetypes
 import re
@@ -76,6 +77,17 @@ _ATTACH_TYPE = {"bill": "bill", "expense": "expense", "bill_payment": "expense",
 # what the statement is attached to when the item is entered
 _CARRIES = ("bill", "expense", "deposit")
 DUPLICATE_DAYS = 3
+
+
+# What to type in Settings, Company: on a Windows server the books are served
+# by the system account, whose home folder is no one's, so the folder is a
+# network path every user (and the server) reaches; on a Mac, one under the
+# home folder.
+FOLDER_EXAMPLE = (
+    r"\\SERVER\FileShare\Accounting\Company\Bookkeeper"
+    if sys.platform == "win32"
+    else "~/DATA/Company/Bookkeeper"
+)
 
 
 def _folder(db: Session) -> Optional[Path]:
@@ -430,7 +442,15 @@ def inbox(db: Session = Depends(get_db)):
                     "items": items,
                 }
             )
-    return {"folder": str(folder), "exists": folder.is_dir(), "files": files}
+    return {
+        "folder": str(folder),
+        "exists": folder.is_dir(),
+        # the folder's "To review", spelled the way this server spells paths
+        # (a Windows server: backslashes), and an example of a folder to type
+        "to_review": str(folder / TO_REVIEW),
+        "example": FOLDER_EXAMPLE,
+        "files": files,
+    }
 
 
 def _sources(folder: Path, data: dict) -> list:
