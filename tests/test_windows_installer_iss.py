@@ -19,7 +19,7 @@ WINDOWS_YML = ROOT / ".github" / "workflows" / "windows.yml"
 
 # The AppId every release so far was installed under: a changed one would
 # install a second copy beside the old instead of upgrading it, in either mode.
-APP_ID = "{f67ccf1c-2072-4f4a-9102-4e3897758a97}"
+APP_ID = "{9c416750-58bf-4e36-a2ce-64e34c2bc1e8}"
 
 # Constants that name one mode's folder whatever the mode, and the auto form
 # that follows it ({autopf}, {autoprograms}/{group}, {autodesktop}, ...).
@@ -128,7 +128,7 @@ def test_the_install_folder_follows_the_mode():
     # the folder every copy since the first was installed in: a path, which
     # the edition year in the product's name does not move (#define InstallName)
     assert _directives().get("DefaultDirName") == r"{autopf}\{#InstallName}"
-    assert '#define InstallName "SlowBooks Pro 2026"' in _text()
+    assert '#define InstallName "Slowbooks Pro (JH ver)"' in _text()
 
 
 def test_no_path_is_fixed_to_one_mode():

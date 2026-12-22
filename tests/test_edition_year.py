@@ -191,16 +191,17 @@ def test_the_installer_keeps_what_is_on_disk_where_it_was():
     removes the old files first: one Start-menu entry and one desktop icon
     after an upgrade, not two."""
     iss = ISS.read_text(encoding="utf-8")
-    assert "AppId={{f67ccf1c-2072-4f4a-9102-4e3897758a97}" in iss
-    assert '#define InstallName "SlowBooks Pro 2026"' in iss
+    assert "AppId={{9c416750-58bf-4e36-a2ce-64e34c2bc1e8}" in iss
+    assert '#define InstallName "Slowbooks Pro (JH ver)"' in iss
     assert "\nDefaultDirName={autopf}\\{#InstallName}\n" in iss
     assert "\nDefaultGroupName={#InstallName}\n" in iss
     icons = iss.split("[Icons]", 1)[1].split("\n[", 1)[0]
     names = re.findall(r'^Name: "([^"]+)"', icons, re.M)
     assert names == [
-        r"{group}\SlowBooks Pro",
-        r"{group}\Uninstall SlowBooks Pro",
-        r"{autodesktop}\SlowBooks Pro",
+        # John's build names its shortcuts for the build
+        r"{group}\{#BuildName}",
+        r"{group}\Uninstall {#BuildName}",
+        r"{autodesktop}\{#BuildName}",
     ], names
     # every shortcut an earlier Setup made is removed before the new ones
     deletes = iss.split("[InstallDelete]", 1)[1].split("\n[", 1)[0]

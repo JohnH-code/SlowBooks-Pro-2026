@@ -23,14 +23,22 @@
 ; installs from upgraded ones, and the Server Edition guide, its scripts'
 ; examples and the support notes all give this folder. AppId, below, is
 ; what makes an upgrade an upgrade, and it never changes.
-#define InstallName "SlowBooks Pro 2026"
+; John's build ("Slowbooks Pro (JH ver)"): installs under its own name,
+; folder, Start-menu group and AppId, so it never upgrades, or is upgraded
+; by, an official SlowBooks Pro install on the same computer. The app keeps
+; PRODUCT_NAME inside (window, sign-in pages), as the Mac build does; only
+; what Windows lists and stores on disk carries the build's name.
+#define BuildName "Slowbooks Pro (JH ver)"
+#define InstallName "Slowbooks Pro (JH ver)"
 
 [Setup]
-AppId={{f67ccf1c-2072-4f4a-9102-4e3897758a97}
+AppId={{9c416750-58bf-4e36-a2ce-64e34c2bc1e8}
 AppName={#ProductName}
 AppVersion={#AppVersion}
-AppPublisher=VonHoltenCodes
-AppPublisherURL=https://github.com/VonHoltenCodes/SlowBooks-Pro-2026
+; What Windows' installed-apps list shows.
+UninstallDisplayName={#BuildName}
+AppPublisher=John Herrnstein (built on VonHoltenCodes SlowBooks Pro)
+AppPublisherURL=https://github.com/JohnH-code/slowbooks-pro-2026
 DefaultDirName={autopf}\{#InstallName}
 DefaultGroupName={#InstallName}
 UninstallDisplayIcon={app}\SlowBooksPro.exe
@@ -105,9 +113,9 @@ Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterin
 [Icons]
 ; Named for the product alone, with no year: a shortcut's name is a file
 ; on disk, and it should not need changing at an edition.
-Name: "{group}\SlowBooks Pro"; Filename: "{app}\SlowBooksPro.exe"
-Name: "{group}\Uninstall SlowBooks Pro"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\SlowBooks Pro"; Filename: "{app}\SlowBooksPro.exe"; Tasks: desktopicon
+Name: "{group}\{#BuildName}"; Filename: "{app}\SlowBooksPro.exe"
+Name: "{group}\Uninstall {#BuildName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#BuildName}"; Filename: "{app}\SlowBooksPro.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
@@ -140,7 +148,7 @@ const
   ServerTask = 'SlowBooksProServer';
   // Where an all-users install registers its uninstaller: Inno Setup's
   // key for the AppId in [Setup], in the 64-bit view (x64 install mode).
-  AllUsersUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{f67ccf1c-2072-4f4a-9102-4e3897758a97}_is1';
+  AllUsersUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{9c416750-58bf-4e36-a2ce-64e34c2bc1e8}_is1';
   WebView2Page = 'https://developer.microsoft.com/microsoft-edge/webview2/';
 
 var
