@@ -7,7 +7,8 @@
  * number and lines, every one of them editable; Enter posts it through the
  * ordinary routes (a bill, a cheque or card charge, a bill payment), with
  * their checks, and the statement is attached to it. Dismiss leaves an
- * item out for good. "Enter all ready" enters, one by one, every item with
+ * item out for good. A ready item has its own Enter beside Review, to go
+ * in as prepared without opening it. "Enter all ready" enters, one by one, every item with
  * no question and nothing to fix. A scanned receipt for an entry already
  * in the books shows beside that entry; Attach puts it on the entry and
  * changes nothing else. A deposit (money received into the bank, from a
@@ -83,7 +84,7 @@ const BookkeeperInbox = {
                     <td class="amount">${formatCurrency(it.total || 0)}</td>
                     <td class="amount">${this._hstOf(it)}</td>
                     <td>${flags.join(' ') || '<span style="color:var(--success, green);">Ready</span>'}</td>
-                    <td style="white-space:nowrap;"><button class="btn btn-sm btn-primary" data-write data-file="${escapeHtml(f.file)}" data-item="${escapeHtml(it.id)}" onclick="BookkeeperInbox.review(this.dataset.file, this.dataset.item)">Review</button>
+                    <td style="white-space:nowrap;">${this._isReady(it) ? `<button class="btn btn-sm btn-primary" data-write data-file="${escapeHtml(f.file)}" data-item="${escapeHtml(it.id)}" onclick="BookkeeperInbox.enterOne(this.dataset.file, this.dataset.item)" title="Enter it as prepared, without opening it">Enter</button> ` : ''}<button class="btn btn-sm ${this._isReady(it) ? 'btn-secondary' : 'btn-primary'}" data-write data-file="${escapeHtml(f.file)}" data-item="${escapeHtml(it.id)}" onclick="BookkeeperInbox.review(this.dataset.file, this.dataset.item)">Review</button>
                         <button class="btn btn-sm btn-secondary" data-write data-destructive data-file="${escapeHtml(f.file)}" data-item="${escapeHtml(it.id)}" onclick="BookkeeperInbox.dismiss(this.dataset.file, this.dataset.item)">Dismiss</button></td>
                 </tr>`;
             }
@@ -352,9 +353,14 @@ const BookkeeperInbox = {
     _ready() {
         const out = [];
         for (const f of this._files) for (const it of f.items || []) {
-            if (!['reconciliation', 'hst_return'].includes(it.kind) && !it.problems.length && !it.questions.length) out.push([f.file, it]);
+            if (this._isReady(it)) out.push([f.file, it]);
         }
         return out;
+    },
+    // No question and nothing to fix: it can go in as prepared, from its
+    // own row (John, 26 Dec 2026) or with Enter all ready.
+    _isReady(it) {
+        return !['reconciliation', 'hst_return'].includes(it.kind) && !it.problems.length && !it.questions.length;
     },
 
     _find(file, id) {
@@ -681,6 +687,22 @@ const BookkeeperInbox = {
             else toast(`Entered: ${it.vendor || ''} ${formatCurrency(it.total || 0)}`);
             App.navigate('#/bookkeeper');
         } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // One ready item entered from its row, as prepared, without opening it
+    // (John, 26 Dec 2026: "a lot of them don't need to be opened").
+    async enterOne(file, id) {
+        const it = this._find(file, id);
+        if (!it || !this._isReady(it)) return;
+        try {
+            if ((it.missing_statement || []).length) {
+                throw new Error(`The statement isn't in To review or Drop (${it.missing_statement.join(', ')}), so it can't be attached. Put it there and open the inbox again.`);
+            }
+            const res = await this._post(file, it, false);
+            if (res && (res.missing || []).length) toast(`Entered, but the statement wasn't found, so it isn't attached: ${res.missing.join(', ')}`, 'error');
+            else toast(`Entered: ${it.vendor || ''} ${formatCurrency(it.total || 0)}`);
+        } catch (err) { toast(err.message, 'error'); }
+        App.navigate('#/bookkeeper');
     },
 
     async enterReady() {

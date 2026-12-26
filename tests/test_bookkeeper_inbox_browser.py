@@ -247,3 +247,48 @@ def test_an_expense_to_a_customer_is_entered_with_the_customer_as_payee(
     txn = db_session.query(Transaction).filter_by(description="Expense: Alderella Holdings Inc.").one()
     assert txn.vendor_id is None
     assert db_session.query(Vendor).filter(Vendor.name.like("Alderella%")).count() == 0
+
+
+def test_a_ready_item_is_entered_from_its_row_without_opening_it(
+    browser, company, client, db_session, seed_accounts, tmp_path
+):
+    """John, 26 Dec 2026: a ready item has its own Enter beside Review; an
+    item with a question has Review only."""
+    from app.models.transactions import Transaction
+
+    folder = tmp_path / "Bookkeeper"
+    (folder / "To review").mkdir(parents=True)
+    db_session.add(Settings(key="bookkeeper_folder", value=str(folder)))
+    db_session.commit()
+    r = client.post("/api/vendors", json={"name": "Merry Maids"})
+    assert r.status_code in (200, 201), r.text
+    ready = {"id": "1", "kind": "expense", "vendor": "Merry Maids", "date": "2031-10-20",
+             "paid_from": "Checking", "memo": "Cleaning",
+             "lines": [{"account": "Office Supplies", "amount": "206.39"}], "attach": False}
+    asked = dict(ready, id="2", questions=["Is this right?"])
+    (folder / "To review" / "card.json").write_text(
+        json.dumps({"title": "Card", "source": [], "items": [ready, asked]})
+    )
+    page, handled = _open(browser, company)
+    try:
+        _visit(page, handled, "#/bookkeeper")
+        page.evaluate(
+            "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
+        )
+        buttons = page.evaluate(
+            """() => [...document.querySelectorAll('button[data-item]')]
+                 .map(b => b.dataset.item + ':' + b.textContent.trim())"""
+        )
+        assert "1:Enter" in buttons and "1:Review" in buttons
+        assert "2:Review" in buttons and "2:Enter" not in buttons
+        page.evaluate("() => document.querySelector('button[data-item=\"1\"]').click()")
+        page.wait_for_function(
+            "() => (BookkeeperInbox._files || []).every(f => !(f.items || []).some(i => String(i.id) === '1'))",
+            timeout=8000,
+        )
+        assert not page.evaluate("() => !!document.getElementById('bk-lines')")  # never opened
+        settle(page, handled)
+    finally:
+        page.close()
+    db_session.expire_all()
+    assert db_session.query(Transaction).filter_by(description="Expense: Merry Maids").count() == 1
